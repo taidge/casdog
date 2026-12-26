@@ -17,7 +17,7 @@ use crate::hoops::{AuthzFilter, AutoSigninFilter, JwtAuth, OptionalJwtAuth};
 #[folder = "$CASDOG_WEB_DIST"]
 struct Assets;
 
-pub fn create_router() -> Router {
+fn business_routes() -> Router {
     Router::new()
         .push(wellknown_router())
         .push(Router::with_path("v1/traces").post(crate::handlers::telemetry::traces))
@@ -26,8 +26,13 @@ pub fn create_router() -> Router {
         .push(cas_root_router())
         .push(api_router())
         .push(oauth_router())
-        .push(swagger_router())
-        .push(static_router())
+}
+
+/// Documentation and static assets are infrastructure, outside the API manifest.
+pub fn create_router() -> Router {
+    let router = business_routes();
+    let doc = document(&router);
+    router.push(swagger_router(doc)).push(static_router())
 }
 
 fn static_router() -> Router {
@@ -314,6 +319,7 @@ fn user_routes() -> Router {
     Router::with_path("users")
         .get(user::list_users)
         .post(user::create_user)
+        .push(Router::with_path("{id}/access").put(user::change_access))
         .push(
             Router::with_path("{id}")
                 .get(user::get_user)
@@ -398,11 +404,13 @@ fn provider_routes() -> Router {
                 .get(provider::get_provider)
                 .put(provider::update_provider)
                 .delete(provider::delete_provider)
-                .push(Router::with_path("network-approval")
-                    .hoop(crate::handlers::provider_network::no_store_hoop)
-                    .get(crate::handlers::provider_network::get)
-                    .post(crate::handlers::provider_network::approve)
-                    .delete(crate::handlers::provider_network::revoke)),
+                .push(
+                    Router::with_path("network-approval")
+                        .hoop(crate::handlers::provider_network::no_store_hoop)
+                        .get(crate::handlers::provider_network::get)
+                        .post(crate::handlers::provider_network::approve)
+                        .delete(crate::handlers::provider_network::revoke),
+                ),
         )
 }
 
@@ -498,11 +506,18 @@ fn syncer_routes() -> Router {
     Router::with_path("syncers")
         .get(syncer::list_syncers)
         .post(syncer::create_syncer)
-        .push(Router::with_path("{id}/network-approval")
-                    .hoop(crate::handlers::provider_network::no_store_hoop)
-            .get(crate::handlers::syncer_network::get)
-            .post(crate::handlers::syncer_network::approve)
-            .delete(crate::handlers::syncer_network::revoke))
+        .push(
+            Router::with_path("{id}/network-approval")
+                .hoop(crate::handlers::provider_network::no_store_hoop)
+                .get(crate::handlers::syncer_network::get)
+                .post(crate::handlers::syncer_network::approve)
+                .delete(crate::handlers::syncer_network::revoke),
+        )
+        .push(
+            Router::with_path("{id}/progress")
+                .hoop(crate::handlers::provider_network::no_store_hoop)
+                .get(syncer::get_syncer_progress),
+        )
         .push(Router::with_path("{id}/run").post(syncer::run_syncer))
         .push(
             Router::with_path("{id}")
@@ -541,14 +556,8 @@ fn mfa_routes() -> Router {
 fn record_routes() -> Router {
     Router::with_path("records")
         .get(record::list_records)
-        .post(record::create_record)
         .push(Router::with_path("filter").post(record::filter_records))
-        .push(
-            Router::with_path("{id}")
-                .get(record::get_record)
-                .put(record::update_record)
-                .delete(record::delete_record),
-        )
+        .push(Router::with_path("{id}").get(record::get_record))
 }
 
 fn saml_routes() -> Router {
@@ -695,14 +704,8 @@ fn subscription_routes() -> Router {
 fn payment_routes() -> Router {
     Router::with_path("payments")
         .get(payment::list_payments)
-        .post(payment::create_payment)
         .push(Router::with_path("invoice").post(payment::invoice_payment))
-        .push(
-            Router::with_path("{id}")
-                .get(payment::get_payment)
-                .put(payment::update_payment)
-                .delete(payment::delete_payment),
-        )
+        .push(Router::with_path("{id}").get(payment::get_payment))
 }
 
 fn transaction_routes() -> Router {
@@ -720,16 +723,10 @@ fn transaction_routes() -> Router {
 fn order_routes() -> Router {
     Router::with_path("orders")
         .get(order::get_orders)
-        .post(order::add_order)
         .push(Router::with_path("{id}/pay").post(order::pay_order))
         .push(Router::with_path("{id}/cancel").post(order::cancel_order))
         .push(Router::with_path("{id}/reconcile").post(order::reconcile_order))
-        .push(
-            Router::with_path("{id}")
-                .get(order::get_order)
-                .put(order::update_order)
-                .delete(order::delete_order),
-        )
+        .push(Router::with_path("{id}").get(order::get_order))
 }
 
 fn ticket_routes() -> Router {
@@ -756,512 +753,110 @@ fn form_routes() -> Router {
         )
 }
 
-fn swagger_router() -> Router {
-    let doc = create_openapi_doc();
+fn swagger_router(doc: OpenApi) -> Router {
     Router::new()
         .push(doc.into_router("/api-doc/openapi.json"))
         .push(Router::with_path("swagger-ui/{**}").get(SwaggerUi::new("/api-doc/openapi.json")))
 }
 
 pub fn create_openapi_doc() -> OpenApi {
-    OpenApi::new("Casdog API", env!("CARGO_PKG_VERSION"))
-        .add_server(salvo::oapi::Server::new("/"))
-        .merge_router(&api_router_for_openapi())
+    document(&business_routes())
 }
 
-fn api_router_for_openapi() -> Router {
-    Router::with_path("api").push(
-        Router::new()
-            .push(Router::with_path("health").get(health::health_check))
-            .push(Router::with_path("signup").post(auth::signup))
-        .push(Router::with_path("request-password-reset").post(crate::handlers::password_reset::request_password_reset))
-        .push(Router::with_path("reset-password").post(crate::handlers::password_reset::reset_password))
-            .push(Router::with_path("login").post(auth::login))
-            .push(Router::with_path("get-app-login").get(auth::get_app_login))
-            .push(Router::with_path("logout").get(auth::logout).post(auth::logout))
-            .push(Router::with_path("get-account").get(auth::get_account))
-            .push(Router::with_path("set-password").post(auth::set_password))
-            .push(Router::with_path("check-user-password").post(auth::check_user_password))
-            .push(Router::with_path("reset-email-or-phone").post(verification::reset_email_or_phone))
-            .push(Router::with_path("grant-consent").post(consent::grant_consent))
-            .push(Router::with_path("revoke-consent").post(consent::revoke_consent))
-            .push(Router::with_path("sso-logout").get(auth::sso_logout).post(auth::sso_logout))
-            .push(Router::with_path("unlink").post(social_login::unlink_provider_compat))
-            .push(
-                Router::with_path("mfa")
-                    .push(Router::with_path("setup/initiate").post(mfa::initiate_mfa_setup))
-                    .push(Router::with_path("setup/verify").post(mfa::verify_mfa_setup))
-                    .push(Router::with_path("setup/enable").post(mfa::enable_mfa))
-                    .push(Router::with_path("delete").post(mfa::delete_mfa))
-                    .push(Router::with_path("set-preferred").post(mfa::set_preferred_mfa)),
-            )
-            .push(Router::with_path("userinfo").get(oidc::userinfo))
-            .push(Router::with_path("captcha").get(verification::get_captcha))
-            .push(Router::with_path("get-captcha-status").get(auth::get_captcha_status))
-            .push(Router::with_path("verify-captcha").post(verification::verify_captcha))
-            .push(Router::with_path("get-email-and-phone").post(verification::get_email_and_phone))
-            .push(Router::with_path("callback").get(auth::callback).post(auth::callback))
-            .push(Router::with_path("device-auth").post(auth::device_auth))
-            .push(Router::with_path("kerberos-login").get(login_compat::kerberos_login))
-                .push(Router::with_path("get-qrcode").get(auth::get_qrcode))
-            .push(Router::with_path("get-webhook-event").get(auth::get_webhook_event))
-            .push(Router::with_path("faceid-signin-begin").get(login_compat::faceid_signin_begin))
-            .push(Router::with_path("faceid-signin-finish").post(login_compat::faceid_signin_finish))
-            .push(
-                Router::with_path("saml")
-                    .push(Router::with_path("metadata").get(saml::saml_metadata))
-                    .push(Router::with_path("login").get(saml::get_saml_login))
-                    .push(Router::with_path("acs").post(saml::saml_acs).get(saml::saml_acs))
-                    .push(
-                        Router::with_path("redirect/{owner}/{application}")
-                            .get(saml::saml_redirect),
-                    ),
-            )
-            .push(Router::with_path("get-saml-login").get(saml::get_saml_login))
-            .push(Router::with_path("acs").post(saml::saml_acs).get(saml::saml_acs))
-            .push(Router::with_path("webauthn/signup/begin").get(webauthn::signup_begin))
-            .push(Router::with_path("webauthn/signup/finish").post(webauthn::signup_finish))
-            .push(Router::with_path("webauthn/signin/begin").get(webauthn::signin_begin))
-            .push(Router::with_path("webauthn/signin/finish").post(webauthn::signin_finish))
-            .push(Router::with_path("webauthn/credentials").get(webauthn::list_credentials))
-            .push(
-                Router::with_path("webauthn/credentials/{id}")
-                    .delete(webauthn::delete_credential),
-            )
-            // Social login endpoints
-            .push(Router::with_path("auth/{provider}").get(social_login::get_provider_auth_url))
-            .push(Router::with_path("auth/{provider}/callback").get(social_login::provider_callback))
-            .push(Router::with_path("unlink").post(social_login::unlink_provider_compat))
-            .push(Router::with_path("auth/{provider}/unlink").post(social_login::unlink_provider))
-            // OAuth endpoints
-            .push(
-                Router::with_path("login/oauth")
-                    .push(Router::with_path("access_token").post(auth::oauth_access_token))
-                    .push(Router::with_path("refresh_token").post(auth::oauth_refresh_token))
-                    .push(Router::with_path("introspect").post(auth::oauth_introspect))
-                    .push(Router::with_path("revoke").post(auth::oauth_revoke)),
-            )
-            .push(
-                Router::with_path("users")
-                    .get(user::list_users)
-                    .post(user::create_user)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(user::get_user)
-                            .put(user::update_user)
-                            .delete(user::delete_user),
-                    ),
-            )
-            .push(
-                Router::with_path("organizations")
-                    .get(organization::list_organizations)
-                    .post(organization::create_organization)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(organization::get_organization)
-                            .put(organization::update_organization)
-                            .delete(organization::delete_organization),
-                    ),
-            )
-            .push(
-                Router::with_path("applications")
-                    .get(application::list_applications)
-                    .post(application::create_application)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(application::get_application)
-                            .put(application::update_application)
-                            .delete(application::delete_application),
-                    ),
-            )
-            .push(
-                Router::with_path("roles")
-                    .get(role::list_roles)
-                    .post(role::create_role)
-                    .push(Router::with_path("assign").post(role::assign_role))
-                    .push(Router::with_path("user/{user_id}").get(role::get_user_roles))
-                    .push(
-                        Router::with_path("{id}")
-                            .get(role::get_role)
-                            .put(role::update_role)
-                            .delete(role::delete_role),
-                    ),
-            )
-            .push(
-                Router::with_path("permissions")
-                    .get(permission::list_permissions)
-                    .post(permission::create_permission)
-                    .push(Router::with_path("assign").post(permission::assign_permission))
-                    .push(
-                        Router::with_path("role/{role_id}").get(permission::get_role_permissions),
-                    )
-                    .push(
-                        Router::with_path("{id}")
-                            .get(permission::get_permission)
-                            .put(permission::update_permission)
-                            .delete(permission::delete_permission),
-                    ),
-            )
-            .push(Router::with_path("enforce").post(policy::enforce))
-            .push(Router::with_path("batch-enforce").post(policy::batch_enforce))
-            .push(Router::with_path("get-all-objects").get(policy::get_all_objects))
-            .push(Router::with_path("get-all-actions").get(policy::get_all_actions))
-            .push(Router::with_path("get-all-roles").get(policy::get_all_roles))
-            .push(
-                Router::with_path("policies")
-                    .get(policy::get_policies)
-                    .post(policy::add_policy)
-                    .delete(policy::remove_policy),
-            )
-            .push(
-                Router::with_path("providers")
-                    .get(provider::list_providers)
-                    .post(provider::create_provider)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(provider::get_provider)
-                            .put(provider::update_provider)
-                            .delete(provider::delete_provider)
-                            .push(Router::with_path("network-approval")
-                    .hoop(crate::handlers::provider_network::no_store_hoop)
-                                .get(crate::handlers::provider_network::get)
-                                .post(crate::handlers::provider_network::approve)
-                                .delete(crate::handlers::provider_network::revoke)),
-                    ),
-            )
-            .push(
-                Router::with_path("tokens")
-                    .get(token::list_tokens)
-                    .post(token::create_token)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(token::get_token)
-                            .put(token::update_token)
-                            .delete(token::delete_token),
-                    ),
-            )
-            .push(
-                Router::with_path("groups")
-                    .get(group::list_groups)
-                    .post(group::create_group)
-                    .push(Router::with_path("add-user").post(group::add_user_to_group))
-                    .push(Router::with_path("remove-user").post(group::remove_user_from_group))
-                    .push(
-                        Router::with_path("{id}")
-                            .get(group::get_group)
-                            .put(group::update_group)
-                            .delete(group::delete_group),
-                    )
-                    .push(Router::with_path("{id}/users").get(group::get_users_in_group)),
-            )
-            .push(
-                Router::with_path("sessions")
-                    .get(session::list_sessions)
-                    .post(session::create_session)
-                    .push(Router::with_path("is-duplicated").post(session::is_session_duplicated))
-                    .push(
-                        Router::with_path("{id}")
-                            .get(session::get_session)
-                            .put(session::update_session)
-                            .delete(session::delete_session),
-                    ),
-            )
-            .push(
-                Router::with_path("certs")
-                    .get(cert::list_certs)
-                    .post(cert::create_cert)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(cert::get_cert)
-                            .put(cert::update_cert)
-                            .delete(cert::delete_cert),
-                    ),
-            )
-            .push(
-                Router::with_path("resources")
-                    .get(resource::list_resources)
-                    .post(resource::create_resource)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(resource::get_resource)
-                            .put(resource::update_resource)
-                            .delete(resource::delete_resource),
-                    ),
-            )
-            .push(
-                Router::with_path("verification")
-                    .push(Router::with_path("send-code").post(verification::send_verification_code))
-                    .push(Router::with_path("verify-code").post(verification::verify_code))
-                    .push(Router::with_path("reset-email-or-phone").post(verification::reset_email_or_phone))
-                    .push(
-                        Router::with_path("entries")
-                            .get(verification::list_verifications)
-                            .push(Router::with_path("{id}").get(verification::get_verification)),
-                    ),
-            )
-            .push(
-                Router::with_path("webhooks")
-                    .get(webhook::list_webhooks)
-                    .post(webhook::create_webhook)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(webhook::get_webhook)
-                            .put(webhook::update_webhook)
-                            .delete(webhook::delete_webhook),
-                    ),
-            )
-            .push(
-                Router::with_path("syncers")
-                    .get(syncer::list_syncers)
-                    .post(syncer::create_syncer)
-                    .push(Router::with_path("{id}/network-approval")
-                    .hoop(crate::handlers::provider_network::no_store_hoop)
-                        .get(crate::handlers::syncer_network::get)
-                        .post(crate::handlers::syncer_network::approve)
-                        .delete(crate::handlers::syncer_network::revoke))
-                    .push(Router::with_path("{id}/run").post(syncer::run_syncer))
-                    .push(
-                        Router::with_path("{id}")
-                            .get(syncer::get_syncer)
-                            .put(syncer::update_syncer)
-                            .delete(syncer::delete_syncer),
-                    ),
-            )
-            .push(
-                Router::with_path("invitations")
-                    .get(invitation::list_invitations)
-                    .post(invitation::create_invitation)
-                    .push(Router::with_path("verify").post(invitation::verify_invitation))
-                    .push(Router::with_path("send").post(invitation::send_invitation))
-                    .push(
-                        Router::with_path("{id}")
-                            .get(invitation::get_invitation)
-                            .put(invitation::update_invitation)
-                            .delete(invitation::delete_invitation),
-                    ),
-            )
-            .push(
-                Router::with_path("records")
-                    .get(record::list_records)
-                    .post(record::create_record)
-                    .push(Router::with_path("filter").post(record::filter_records))
-                    .push(
-                        Router::with_path("{id}")
-                            .get(record::get_record)
-                            .put(record::update_record)
-                            .delete(record::delete_record),
-                    ),
-            )
-            .push(
-                Router::with_path("models")
-                    .get(model::list_models)
-                    .post(model::create_model)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(model::get_model)
-                            .put(model::update_model)
-                            .delete(model::delete_model),
-                    ),
-            )
-            .push(
-                Router::with_path("adapters")
-                    .get(adapter::list_adapters)
-                    .post(adapter::create_adapter)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(adapter::get_adapter)
-                            .put(adapter::update_adapter)
-                            .delete(adapter::delete_adapter),
-                    ),
-            )
-            .push(
-                Router::with_path("enforcers")
-                    .get(enforcer::list_enforcers)
-                    .post(enforcer::create_enforcer)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(enforcer::get_enforcer)
-                            .put(enforcer::update_enforcer)
-                            .delete(enforcer::delete_enforcer),
-                    ),
-            )
-            .push(
-                Router::with_path("rules")
-                    .get(rule::list_rules)
-                    .post(rule::create_rule)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(rule::get_rule)
-                            .put(rule::update_rule)
-                            .delete(rule::delete_rule),
-                    ),
-            )
-            .push(
-                Router::with_path("sites")
-                    .get(site::list_sites)
-                    .post(site::create_site)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(site::get_site)
-                            .put(site::update_site)
-                            .delete(site::delete_site),
-                    ),
-            )
-            // Phase 8: Extra convenience query endpoints
-            .push(Router::with_path("get-global-users").get(user_extra::get_global_users))
-            .push(Router::with_path("get-sorted-users").get(user_extra::get_sorted_users))
-            .push(Router::with_path("get-user-count").get(user_extra::get_user_count))
-            .push(Router::with_path("get-organization-names").get(org_extra::get_organization_names))
-            .push(Router::with_path("get-user-application").get(app_extra::get_user_application))
-            .push(Router::with_path("get-organization-applications").get(app_extra::get_organization_applications))
-            .push(Router::with_path("get-default-application").get(app_extra::get_default_application))
-            .push(Router::with_path("get-global-providers").get(provider_extra::get_global_providers))
-            .push(Router::with_path("get-global-certs").get(cert_extra::get_global_certs))
-            .push(Router::with_path("get-global-rules").get(rule::get_global_rules))
-            .push(Router::with_path("get-global-sites").get(site::get_global_sites))
-            .push(Router::with_path("get-permissions-by-submitter").get(permission_extra::get_permissions_by_submitter))
-            .push(Router::with_path("get-permissions-by-role").get(permission_extra::get_permissions_by_role))
-            .push(Router::with_path("get-dashboard").get(dashboard::get_dashboard))
-            .push(Router::with_path("metrics").get(dashboard::get_metrics))
-            .push(Router::with_path("send-email").post(messaging::send_email))
-            .push(Router::with_path("send-sms").post(messaging::send_sms))
-            .push(Router::with_path("send-notification").post(messaging::send_notification))
-            .push(Router::with_path("run-casbin-command").get(casbin_cli::run_casbin_command))
-            .push(Router::with_path("refresh-engines").post(casbin_cli::refresh_engines))
-            .push(Router::with_path("get-verifications").get(verification::list_verifications))
-            .push(Router::with_path("get-verification").get(verification::get_verification_by_query))
-            .push(Router::with_path("get-ldaps").get(ldap::get_ldaps))
-            .push(Router::with_path("get-ldap").get(ldap::get_ldap))
-            .push(Router::with_path("add-ldap").post(ldap::add_ldap))
-            .push(Router::with_path("update-ldap").post(ldap::update_ldap))
-            .push(Router::with_path("delete-ldap").post(ldap::delete_ldap))
-            .push(Router::with_path("get-ldap-users").get(ldap::get_ldap_users))
-            .push(Router::with_path("sync-ldap-users").post(ldap::sync_ldap_users))
-            .push(Router::with_path("notify-payment").post(payment::notify_payment))
-            .push(
-                Router::with_path("notify-payment/{owner}/{payment}").post(payment::notify_payment),
-            )
-            .push(Router::with_path("invoice-payment").post(payment::invoice_payment))
-            .push(Router::with_path("pay-order").post(order::pay_order))
-        .push(Router::with_path("reconcile-order").post(order::reconcile_order))
-            .push(Router::with_path("cancel-order").post(order::cancel_order))
-            .push(Router::with_path("get-system-info").get(system::get_system_info))
-            .push(Router::with_path("get-version-info").get(system::get_version_info))
-            .push(Router::with_path("get-prometheus-info").get(system::get_prometheus_info))
-            .push(Router::with_path("impersonate-user").post(impersonation::impersonate_user))
-            .push(Router::with_path("exit-impersonate-user").post(impersonation::exit_impersonate_user))
-            .push(
-                Router::with_path("products")
-                    .get(product::list_products)
-                    .post(product::create_product)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(product::get_product)
-                            .put(product::update_product)
-                            .delete(product::delete_product),
-                    ),
-            )
-            .push(
-                Router::with_path("plans")
-                    .get(plan::list_plans)
-                    .post(plan::create_plan)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(plan::get_plan)
-                            .put(plan::update_plan)
-                            .delete(plan::delete_plan),
-                    ),
-            )
-            .push(
-                Router::with_path("pricings")
-                    .get(pricing::list_pricings)
-                    .post(pricing::create_pricing)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(pricing::get_pricing)
-                            .put(pricing::update_pricing)
-                            .delete(pricing::delete_pricing),
-                    ),
-            )
-            .push(
-                Router::with_path("subscriptions")
-                    .get(subscription::list_subscriptions)
-                    .post(subscription::create_subscription)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(subscription::get_subscription)
-                            .put(subscription::update_subscription)
-                            .delete(subscription::delete_subscription),
-                    ),
-            )
-            .push(
-                Router::with_path("payments")
-                    .get(payment::list_payments)
-                    .post(payment::create_payment)
-                    .push(Router::with_path("notify").post(payment::notify_payment))
-                    .push(Router::with_path("invoice").post(payment::invoice_payment))
-                    .push(
-                        Router::with_path("{id}")
-                            .get(payment::get_payment)
-                            .put(payment::update_payment)
-                            .delete(payment::delete_payment),
-                    ),
-            )
-            .push(
-                Router::with_path("transactions")
-                    .get(transaction::list_transactions)
-                    .post(transaction::create_transaction)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(transaction::get_transaction)
-                            .put(transaction::update_transaction)
-                            .delete(transaction::delete_transaction),
-                    ),
-            )
-            .push(
-                Router::with_path("orders")
-                    .get(order::get_orders)
-                    .post(order::add_order)
-                    .push(Router::with_path("{id}/pay").post(order::pay_order))
-                    .push(Router::with_path("{id}/cancel").post(order::cancel_order))
-        .push(Router::with_path("{id}/reconcile").post(order::reconcile_order))
-                    .push(
-                        Router::with_path("{id}")
-                            .get(order::get_order)
-                            .put(order::update_order)
-                            .delete(order::delete_order),
-                    ),
-            )
-            .push(
-                Router::with_path("tickets")
-                    .get(ticket::get_tickets)
-                    .post(ticket::add_ticket)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(ticket::get_ticket)
-                            .put(ticket::update_ticket)
-                            .delete(ticket::delete_ticket),
-                    ),
-            )
-            .push(
-                Router::with_path("forms")
-                    .get(form::get_forms)
-                    .post(form::add_form)
-                    .push(
-                        Router::with_path("{id}")
-                            .get(form::get_form)
-                            .put(form::update_form)
-                            .delete(form::delete_form),
-                    ),
-            )
-            .push(Router::with_path("upload-users").post(upload::upload_users))
-            .push(Router::with_path("upload-groups").post(upload::upload_groups))
-            .push(Router::with_path("upload-roles").post(upload::upload_roles))
-            .push(Router::with_path("upload-permissions").post(upload::upload_permissions))
-            // File upload/download/delete with storage provider integration
-            .push(Router::with_path("upload-resource").post(upload::upload_resource))
-            .push(Router::with_path("download-resource/{id}").get(upload::download_resource))
-            .push(Router::with_path("resource-url/{id}").get(upload::resource_url))
-            .push(Router::with_path("delete-resource/{id}").post(upload::delete_resource_with_file)),
-    )
+use salvo::oapi::{Operation, PathItemType};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Public,
+    Optional,
+    Authenticated,
+}
+
+#[derive(Debug)]
+pub struct Route {
+    pub path: String,
+    pub method: PathItemType,
+    pub access: Access,
+}
+
+// Salvo exposes routing filters as trait objects. Read the same path: and
+// method: descriptors consumed by salvo-oapi. Unknown methods fail loudly.
+fn inventory(router: &Router, base: &str, mut access: Access, out: &mut Vec<Route>) {
+    let mut path = base.to_owned();
+    let mut method = None;
+    for filter in router.filters() {
+        let info = format!("{filter:?}");
+        if let Some(segment) = info.strip_prefix("path:") {
+            let segment = segment.trim_matches('/');
+            if !segment.is_empty() {
+                path.push('/');
+                path.push_str(segment);
+            }
+        } else if let Some(verb) = info.strip_prefix("method:") {
+            method = Some(match verb {
+                "GET" => PathItemType::Get,
+                "PUT" => PathItemType::Put,
+                "POST" => PathItemType::Post,
+                "DELETE" => PathItemType::Delete,
+                "PATCH" => PathItemType::Patch,
+                "HEAD" => PathItemType::Head,
+                "OPTIONS" => PathItemType::Options,
+                _ => panic!("Undocumented HTTP method {verb}"),
+            });
+        }
+    }
+    for hoop in router.hoops() {
+        if hoop.type_name() == std::any::type_name::<JwtAuth>() {
+            access = Access::Authenticated;
+        }
+        if hoop.type_name() == std::any::type_name::<OptionalJwtAuth>() {
+            access = Access::Optional;
+        }
+    }
+    if router.goal.is_some() {
+        out.push(Route {
+            path: path.clone(),
+            method: method.expect("Declare an HTTP method for every API route"),
+            access,
+        });
+    }
+    for child in router.routers() {
+        inventory(child, &path, access, out);
+    }
+}
+pub fn route_inventory() -> Vec<Route> {
+    let mut routes = Vec::new();
+    inventory(&business_routes(), "", Access::Public, &mut routes);
+    routes
+}
+fn document(router: &Router) -> OpenApi {
+    let mut doc = OpenApi::new("Casdog API", env!("CARGO_PKG_VERSION"))
+        .add_server(salvo::oapi::Server::new("/"))
+        .merge_router(router);
+    let mut routes = Vec::new();
+    inventory(router, "", Access::Public, &mut routes);
+    for route in routes {
+        let operation = doc
+            .paths
+            .entry(route.path.clone())
+            .or_default()
+            .operations
+            .entry(route.method)
+            .or_insert_with(|| {
+                Operation::new()
+                    .add_response("default", salvo::oapi::Response::new("Protocol response"))
+            });
+        operation.operation_id = Some(format!(
+            "{:?}{}",
+            route.method,
+            route.path.replace('/', "_").replace(['{', '}'], "")
+        ));
+        if route.access == Access::Authenticated {
+            operation
+                .responses
+                .entry("401".to_owned())
+                .or_insert_with(|| salvo::oapi::Response::new("Authentication required").into());
+        }
+    }
+    doc
 }

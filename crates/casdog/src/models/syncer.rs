@@ -3,7 +3,7 @@ use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, FromRow, ToSchema)]
 pub struct Syncer {
     pub id: String,
     pub owner: String,
@@ -115,6 +115,7 @@ pub struct UpdateSyncerRequest {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SyncerResponse {
+    pub supports_network_approval: bool,
     pub id: String,
     pub owner: String,
     pub name: String,
@@ -148,6 +149,7 @@ pub struct SyncerResponse {
 impl From<Syncer> for SyncerResponse {
     fn from(s: Syncer) -> Self {
         Self {
+            supports_network_approval: s.source().is_ok_and(Source::network_approval),
             id: s.id,
             owner: s.owner,
             name: s.name,
@@ -201,4 +203,50 @@ pub struct TestSyncerDbRequest {
 pub struct TestSyncerDbResponse {
     pub success: bool,
     pub message: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Source {
+    Postgres,
+    MySql,
+    Keycloak,
+    Ldap,
+    ActiveDirectory,
+    Scim,
+    Azure,
+    Google,
+}
+impl Source {
+    pub fn writable(self) -> bool {
+        matches!(self, Self::Postgres | Self::MySql)
+    }
+    pub fn staged(self) -> bool {
+        matches!(self, Self::Azure | Self::Google)
+    }
+    pub fn network_approval(self) -> bool {
+        self.staged() || self == Self::MySql
+    }
+}
+impl Syncer {
+    pub fn source(&self) -> crate::error::AppResult<Source> {
+        use Source::*;
+        let driver = self
+            .database_type
+            .as_deref()
+            .unwrap_or("postgres")
+            .to_ascii_lowercase();
+        match (self.syncer_type.as_str(), driver.as_str()) {
+            ("Database", "mysql" | "mariadb") => Ok(MySql),
+            ("Database", "postgres" | "postgresql") => Ok(Postgres),
+            ("Keycloak", "postgres" | "postgresql") => Ok(Keycloak),
+            ("LDAP", _) => Ok(Ldap),
+            ("Active Directory", _) => Ok(ActiveDirectory),
+            ("SCIM", _) => Ok(Scim),
+            ("Azure AD", _) => Ok(Azure),
+            ("Google Workspace", _) => Ok(Google),
+            _ => Err(crate::error::AppError::Validation(
+                "Unsupported syncer type or driver".into(),
+            )),
+        }
+    }
 }

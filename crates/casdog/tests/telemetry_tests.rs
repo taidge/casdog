@@ -2,7 +2,6 @@
 //! receiver APIs backed by PostgreSQL (not a JSON placeholder receiver).
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     hoops::authz::Principal,
     services::telemetry_service::{self as telemetry, MAX_BODY, ReceiverInput, Signal},
 };
@@ -278,12 +277,8 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
-        let service = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(diesel),
-        );
+        let service = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
         let owner = format!("otlp-{}", uuid::Uuid::new_v4());
         let other = format!("otlp-other-{}", uuid::Uuid::new_v4());
         let admin = uuid::Uuid::new_v4().to_string();

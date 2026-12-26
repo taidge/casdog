@@ -246,3 +246,46 @@ pub async fn record_failure_conn(conn: &mut PgConnection, secret: &str) -> AppRe
     }
     Ok(())
 }
+
+pub(crate) fn public_origin() -> AppResult<String> {
+    let config = crate::config::AppConfig::get();
+    let origin = config
+        .server
+        .public_url
+        .unwrap_or_else(|| format!("http://{}:{}", config.server.host, config.server.port));
+    let parsed = reqwest::Url::parse(&origin)
+        .map_err(|_| AppError::Config("Invalid server.public_url".into()))?;
+    let loopback = matches!(
+        parsed.host_str(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+    );
+    if (parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback))
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.path() != "/"
+    {
+        return Err(AppError::Config(
+            "server.public_url must be an HTTPS origin (HTTP loopback allowed for development)"
+                .into(),
+        ));
+    }
+    Ok(parsed.origin().ascii_serialization())
+}
+pub(crate) async fn ensure_social_account_policy_conn(
+    conn: &mut PgConnection,
+    user: &crate::models::User,
+) -> AppResult<()> {
+    if user.is_deleted || user.is_forbidden {
+        return Err(AppError::Authentication("User account is disabled".into()));
+    }
+    let enabled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organizations WHERE name = $1 AND is_deleted = false AND disable_signin = false)")
+        .bind(&user.owner).fetch_one(&mut *conn).await?;
+    if !enabled {
+        return Err(AppError::Authentication(
+            "Organization sign-in is disabled".into(),
+        ));
+    }
+    Ok(())
+}

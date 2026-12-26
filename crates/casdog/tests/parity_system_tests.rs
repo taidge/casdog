@@ -109,7 +109,7 @@ async fn global_forms_returns_persisted_schemas_only_to_global_admin() {
 #[tokio::test]
 #[ignore = "requires CASDOG_TEST_DATABASE_URL"]
 async fn discovery_requires_configured_tenant_issuer_and_checks_document_issuer() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let pool = PgPool::connect(&std::env::var("CASDOG_TEST_DATABASE_URL").unwrap())
         .await
         .unwrap();
@@ -119,8 +119,14 @@ async fn discovery_requires_configured_tenant_issuer_and_checks_document_issuer(
     let server = tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 2048];
-            socket.read(&mut request).await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap() > 0 {
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
             let body=json!({"issuer":server_issuer,"authorization_endpoint":"https://idp.example/authorize"}).to_string();
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
         }

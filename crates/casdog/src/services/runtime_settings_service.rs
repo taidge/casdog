@@ -12,7 +12,7 @@ use crate::{
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeSettings {
     pub db_max_open_conns: i64,
-    pub db_max_idle_conns: i64,
+    pub db_idle_seconds: i64,
     pub db_conn_max_lifetime: i64,
     pub record_retention_days: i64,
 }
@@ -28,11 +28,9 @@ impl RuntimeSettings {
         let settings: Self = serde_json::from_value(Value::Object(data))
             .map_err(|_| AppError::Validation("Invalid or unknown settings fields".into()))?;
         if !(0..=4096).contains(&settings.db_max_open_conns)
-            || !(0..=4096).contains(&settings.db_max_idle_conns)
+            || !(0..=86400).contains(&settings.db_idle_seconds)
             || !(0..=31536000).contains(&settings.db_conn_max_lifetime)
             || !(0..=365000).contains(&settings.record_retention_days)
-            || (settings.db_max_open_conns > 0
-                && settings.db_max_idle_conns > settings.db_max_open_conns)
         {
             return Err(AppError::Validation(
                 "Invalid connection pool limits or record retention days".into(),

@@ -2,7 +2,6 @@
 //! Syncer CRUD/run APIs. Source PostgreSQL is a different database.
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     models::{User, UserResponse},
     services::{
         AuthService, PasswordService, SyncerService, UserService, syncer_executor::SyncerExecutor,
@@ -143,20 +142,16 @@ impl Fixture {
                 .bind(id).bind(org).bind(name).bind(display).bind(&hash).bind(is_admin).execute(&pool).await.unwrap();
         }
         sqlx::query("INSERT INTO users(id,owner,name,display_name,password_hash,external_id) VALUES($1,$2,'alice','Foreign Alice','foreign-hash','s1')").bind(uuid::Uuid::new_v4().to_string()).bind(&foreign).execute(&pool).await.unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
         let account: User = sqlx::query_as("SELECT * FROM users WHERE id=$1")
             .bind(&admin)
             .fetch_one(&pool)
             .await
             .unwrap();
-        let token = AuthService::new(UserService::new(diesel.clone()))
+        let token = AuthService::new(UserService::new(pool.clone()))
             .generate_token(&UserResponse::from(account))
             .unwrap();
-        let service = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(diesel),
-        );
+        let service = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
         let password = source_url
             .password()
             .unwrap_or("fixture-source-secret")
@@ -269,19 +264,10 @@ async fn normal_syncer_crud_uses_real_schema_masks_credentials_and_imports_exter
         rest["database"],
         f.source_url.path().trim_start_matches('/')
     );
-    let legacy = f
-        .json(
-            "GET",
-            &format!("/api/get-syncer?id={}/external", f.owner),
-            None,
-        )
-        .await;
-    assert_eq!(legacy["data"]["password"], "***");
-    assert_eq!(legacy["data"]["tableColumns"][0]["isKey"], true);
-    assert!(!legacy.to_string().contains(&f.password));
+    assert!(!rest.to_string().contains(&f.password));
     f.json(
-        "POST",
-        &format!("/api/update-syncer?id={}/external", f.owner),
+        "PUT",
+        &format!("/api/syncers/{id}"),
         Some(json!({"owner":f.owner,"name":"external","password":"***","syncInterval":3})),
     )
     .await;
@@ -332,14 +318,14 @@ async fn normal_syncer_crud_uses_real_schema_masks_credentials_and_imports_exter
         Some(StatusCode::FORBIDDEN)
     );
     let list = f
-        .json("GET", &format!("/api/get-syncers?owner={}", f.owner), None)
+        .json("GET", &format!("/api/syncers?owner={}", f.owner), None)
         .await;
-    assert_eq!(list["data2"], 1);
-    assert_eq!(list["data"][0]["password"], "***");
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["items"][0]["password"], "***");
     assert_eq!(
         f.request(
-            "POST",
-            &format!("/api/update-syncer?id={}/external", f.owner),
+            "PUT",
+            &format!("/api/syncers/{id}"),
             Some(json!({"organization":f.foreign}))
         )
         .await
@@ -360,12 +346,12 @@ async fn normal_syncer_crud_uses_real_schema_masks_credentials_and_imports_exter
         .status_code,
         Some(StatusCode::FORBIDDEN)
     );
-    f.json(
-        "POST",
-        "/api/delete-syncer",
-        Some(json!({"owner":f.owner,"name":"external"})),
-    )
-    .await;
+    assert_eq!(
+        f.request("DELETE", &format!("/api/syncers/{id}"), None)
+            .await
+            .status_code,
+        Some(StatusCode::NO_CONTENT)
+    );
     let runtime: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM syncer_runtime_state WHERE syncer_id=$1")
             .bind(&id)
@@ -509,7 +495,7 @@ async fn password_mapping_is_explicit_idempotent_and_failed_batches_roll_back_wi
     let mut forbidden = f.database_body("unsafe", "people");
     forbidden["tableColumns"][1]["casdoorName"] = json!("IsAdmin");
     assert_eq!(
-        f.request("POST", "/api/add-syncer", Some(forbidden))
+        f.request("POST", "/api/syncers", Some(forbidden))
             .await
             .status_code,
         Some(StatusCode::BAD_REQUEST)
@@ -763,10 +749,11 @@ async fn real_ldap_bind_search_uses_mapping_preserves_password_and_tenant_and_re
     .unwrap();
     let mapping = json!([{"name":"dn","type":"String","casdoorName":"Id","isKey":true},{"name":"uid","type":"String","casdoorName":"Name"},{"name":"cn","type":"String","casdoorName":"DisplayName"},{"name":"MAIL","type":"String","casdoorName":"Email"}]);
     let body = json!({"owner":f.owner,"name":"directory","organization":f.owner,"type":"LDAP","host":endpoint,"port":389,"user":"cn=sync,dc=test","password":"directory-secret","database":"dc=test","table":"(objectClass=person)","tableColumns":mapping,"isReadOnly":true});
-    f.json("POST", "/api/add-syncer", Some(body)).await;
+    let saved = f.json("POST", "/api/syncers", Some(body)).await;
+    let id = saved["id"].as_str().unwrap();
     f.json(
-        "POST",
-        &format!("/api/update-syncer?id={}/directory", f.owner),
+        "PUT",
+        &format!("/api/syncers/{id}"),
         Some(json!({"password":"***"})),
     )
     .await;
@@ -790,8 +777,8 @@ async fn real_ldap_bind_search_uses_mapping_preserves_password_and_tenant_and_re
     assert_eq!(f.user().await.name, "renamed-ldap-alice");
     assert_eq!(f.user().await.id, before.id);
     f.json(
-        "POST",
-        &format!("/api/update-syncer?id={}/directory", f.owner),
+        "PUT",
+        &format!("/api/syncers/{id}"),
         Some(json!({"password":"wrong-directory-secret"})),
     )
     .await;
@@ -1307,12 +1294,7 @@ async fn writable_credentials_preserve_source_encoding_reject_algorithm_changes_
         (bcrypt.clone(), "BCRYPT".into(), None),
         "unmodified encoded credential representation is preserved exactly"
     );
-    f.json(
-        "PUT",
-        &format!("/api/users/{}", f.user),
-        Some(json!({"password":"NewArgonPassword42!"})),
-    )
-    .await;
+    sqlx::query("UPDATE users SET password_hash=$2,password_type='argon2',password_salt=NULL,updated_at=now() WHERE id=$1").bind(&f.user).bind(casdog::services::UserService::hash_password("NewArgonPassword42!").unwrap()).execute(&f.pool).await.unwrap();
     assert_eq!(f.run(&id).await["recordsExported"], 1);
     let exported: (String, String) = sqlx::query_as(&format!(
         "SELECT secret,kind FROM {}.people WHERE source_id='s1'",
@@ -1326,12 +1308,7 @@ async fn writable_credentials_preserve_source_encoding_reject_algorithm_changes_
             .unwrap()
     );
     assert_eq!(exported.1, "ARGON2");
-    f.json(
-        "PUT",
-        &format!("/api/users/{}", empty.id),
-        Some(json!({"password":"EmptySourceLocalPassword42!"})),
-    )
-    .await;
+    sqlx::query("UPDATE users SET password_hash=$2,password_type='argon2',password_salt=NULL,updated_at=now() WHERE id=$1").bind(&empty.id).bind(casdog::services::UserService::hash_password("EmptySourceLocalPassword42!").unwrap()).execute(&f.pool).await.unwrap();
     assert_eq!(f.run(&id).await["conflicts"], 1);
     assert!(
         sqlx::query_scalar::<_, Option<String>>(&format!(
@@ -1344,12 +1321,7 @@ async fn writable_credentials_preserve_source_encoding_reject_algorithm_changes_
         .is_none(),
         "an empty source hash with a bcrypt declaration still forbids exporting Argon2"
     );
-    f.json(
-        "PUT",
-        &format!("/api/users/{bob}"),
-        Some(json!({"password":"NewLocalArgonPassword42!"})),
-    )
-    .await;
+    sqlx::query("UPDATE users SET password_hash=$2,password_type='argon2',password_salt=NULL,updated_at=now() WHERE id=$1").bind(&bob).bind(casdog::services::UserService::hash_password("NewLocalArgonPassword42!").unwrap()).execute(&f.pool).await.unwrap();
     let refused = f.run(&id).await;
     assert_eq!(refused["conflicts"], 2);
     assert_eq!(
@@ -1443,7 +1415,14 @@ async fn postgres_writeback_reverses_affiliation_and_boolean_values_with_typed_n
     f.json(
         "PUT",
         &format!("/api/users/{}", f.user),
-        Some(json!({"affiliation":"Support","is_forbidden":true})),
+        Some(json!({"affiliation":"Support"})),
+    )
+    .await;
+    let version = f.user().await.profile_version;
+    f.json(
+        "PUT",
+        &format!("/api/users/{}/access", f.user),
+        Some(json!({"profile_version":version,"is_forbidden":true})),
     )
     .await;
     assert_eq!(f.run(&id).await["recordsExported"], 1);
@@ -2485,4 +2464,52 @@ async fn active_directory_guid_identity_profile_defaults_and_uac_survive_dn_and_
     assert_ne!(rejected.status_code, Some(StatusCode::OK));
     server.abort();
     f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated IAM and directory databases"]
+async fn blocked_source_releases_local_pool_and_edits_win_over_completion() {
+    let slow = Fixture::new().await;
+    let fast = Fixture::new().await;
+    let single = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("CASDOG_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let mut gate = slow.source.begin().await.unwrap();
+    sqlx::query(&format!(
+        "LOCK TABLE {}.people IN ACCESS EXCLUSIVE MODE",
+        slow.schema
+    ))
+    .execute(&mut *gate)
+    .await
+    .unwrap();
+    let a = slow.create("blocked", "people").await;
+    let b = fast.create("other", "people").await;
+    let pool = single.clone();
+    let job = tokio::spawn(async move { SyncerExecutor::execute_all_due(&pool).await });
+    tokio::time::timeout(Duration::from_secs(12),async{
+        loop{
+            let waiting:bool=sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_locks WHERE relation=to_regclass($1) AND NOT granted)")
+            .bind(format!("{}.people",slow.schema)).fetch_one(&slow.source).await.unwrap();
+            let done:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM syncer_runtime_state WHERE syncer_id=$1 AND last_success_at IS NOT NULL)").bind(&b).fetch_one(&single).await.unwrap();
+            if waiting && done{break;}
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("a blocked source monopolized the only local connection or another tenant's slot");
+    assert!(SyncerService::run_sync(&single, &a).await.is_err());
+    slow.json(
+        "PUT",
+        &format!("/api/syncers/{a}"),
+        Some(json!({"syncInterval":61})),
+    )
+    .await;
+    gate.commit().await.unwrap();
+    let results = job.await.unwrap().unwrap();
+    assert!(results[&b].success);
+    let state:(bool,i32,bool)=sqlx::query_as("SELECT next_run_at<=clock_timestamp(),consecutive_failures,lease_token IS NULL FROM syncer_runtime_state WHERE syncer_id=$1").bind(&a).fetch_one(&single).await.unwrap();
+    assert_eq!(state, (true, 1, true));
+    single.close().await;
+    slow.cleanup().await;
+    fast.cleanup().await;
 }

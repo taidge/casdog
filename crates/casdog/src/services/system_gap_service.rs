@@ -74,9 +74,38 @@ pub async fn client(url: &Url, allow_private: bool) -> AppResult<reqwest::Client
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
+    let addresses = checked_addresses(
+        host,
+        url.port_or_known_default().unwrap_or(443),
+        allow_private,
+    )
+    .await?;
+    reqwest::Client::builder()
+        .no_proxy()
+        .resolve_to_addrs(host, &addresses)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(2))
+        .build()
+        .map_err(internal)
+}
+
+/// Resolve once for transports which keep the original hostname for TLS while
+/// connecting only to these reviewed addresses. Callers must pin these answers.
+pub async fn checked_addresses(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+) -> AppResult<Vec<std::net::SocketAddr>> {
+    if host.is_empty()
+        || host.len() > 255
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid("Invalid network host"));
+    }
     let addresses: Vec<_> = tokio::time::timeout(
         Duration::from_secs(3),
-        tokio::net::lookup_host((host, url.port_or_known_default().unwrap_or(443))),
+        tokio::net::lookup_host((host, port)),
     )
     .await
     .map_err(|_| invalid("Provider DNS lookup timed out"))?
@@ -108,14 +137,7 @@ pub async fn client(url: &Url, allow_private: bool) -> AppResult<reqwest::Client
     {
         return Err(denied());
     }
-    reqwest::Client::builder()
-        .no_proxy()
-        .resolve_to_addrs(host, &addresses)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(8))
-        .connect_timeout(Duration::from_secs(2))
-        .build()
-        .map_err(internal)
+    Ok(addresses)
 }
 
 pub async fn limited_bytes(mut response: reqwest::Response, limit: usize) -> AppResult<Vec<u8>> {

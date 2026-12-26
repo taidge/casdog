@@ -1,6 +1,6 @@
 //! Real database authorization regressions. Run ignored tests with an explicitly
 //! configured disposable CASDOG_TEST_DATABASE_URL after applying migrations.
-use casdog::{config::AppConfig, diesel_pool::create_diesel_pool};
+use casdog::config::AppConfig;
 use jsonwebtoken::{EncodingKey, Header, encode};
 use salvo::{
     prelude::*,
@@ -91,12 +91,8 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
-        let service = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(diesel),
-        );
+        let service = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
         let id = || uuid::Uuid::new_v4().to_string();
         let tenant = format!("authz-{}", id());
         let other = format!("authz-other-{}", id());
@@ -336,8 +332,9 @@ async fn rest_and_scim_enforce_actual_owner_lists_self_fields_and_foreign_keys()
         .send(&f.service)
         .await;
     let body: Value = res.take_json().await.unwrap();
-    assert_eq!(body["total"], 1);
-    assert_eq!(body["data"][0]["id"], f.user_id);
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(body["items"][0]["id"], f.user_id);
+    assert!(body["next_cursor"].is_null());
     f.cleanup().await;
 }
 

@@ -87,6 +87,14 @@ pub fn validate_oauth_configuration(provider: &Provider) -> AppResult<()> {
     }
     let mapped = mapping(provider.user_mapping.as_deref())?;
     let headers = oauth_headers(provider)?;
+    if builtin(&provider.provider_type)
+        && provider
+            .client_secret
+            .as_deref()
+            .is_some_and(super::oidc_identity::contains_private_credential)
+    {
+        return Err(invalid());
+    }
     if builtin(&provider.provider_type) && provider.method.as_deref().is_some_and(|v| !v.is_empty())
     {
         return Err(invalid());
@@ -432,6 +440,15 @@ pub fn create_oauth_provider_record_with_policy(
             client_auth: super::generic_oauth::configured_client_auth(provider)?
                 .unwrap_or("client_secret_post")
                 .into(),
+            client_assertion_algorithm: if super::generic_oauth::configured_client_auth(provider)?
+                == Some("private_key_jwt")
+            {
+                Some(super::oidc_identity::validate_client_credential(
+                    provider.client_secret.as_deref().ok_or_else(invalid)?,
+                )?)
+            } else {
+                None
+            },
         };
         return Ok(Box::new(
             super::generic_oauth::GenericOAuthProvider::from_resolved(
@@ -483,12 +500,6 @@ impl OAuthProviderTrait for ScopedProvider {
         }
         original
     }
-    async fn exchange_code(&self, code: &str, redirect: &str) -> AppResult<String> {
-        self.inner.exchange_code(code, redirect).await
-    }
-    async fn get_user_info(&self, token: &str) -> AppResult<ProviderUserInfo> {
-        self.inner.get_user_info(token).await
-    }
     async fn exchange_code_token(
         &self,
         code: &str,
@@ -499,25 +510,18 @@ impl OAuthProviderTrait for ScopedProvider {
             .exchange_code_token(code, redirect, context)
             .await
     }
-    async fn get_user_info_token(
-        &self,
-        token: &OAuthToken,
-        context: &OAuthExchangeContext,
-    ) -> AppResult<ProviderUserInfo> {
-        self.inner.get_user_info_token(token, context).await
-    }
     async fn verify_identity(
         &self,
         token: &OAuthToken,
         context: &OAuthExchangeContext,
-    ) -> AppResult<Option<Value>> {
+    ) -> AppResult<Option<VerifiedIdentity>> {
         self.inner.verify_identity(token, context).await
     }
     async fn get_user_info_verified(
         &self,
         token: &OAuthToken,
         context: &OAuthExchangeContext,
-        identity: Option<Value>,
+        identity: Option<VerifiedIdentity>,
     ) -> AppResult<ProviderUserInfo> {
         self.inner
             .get_user_info_verified(token, context, identity)
@@ -534,54 +538,35 @@ pub trait OAuthProviderTrait: Send + Sync {
     /// Get the authorization URL for redirecting the user
     fn get_auth_url(&self, redirect_uri: &str, state: &str, scope: Option<&str>) -> String;
 
-    /// Exchange authorization code for access token
-    async fn exchange_code(&self, code: &str, redirect_uri: &str) -> AppResult<String>;
-
-    /// Get user info from the provider using the access token
-    async fn get_user_info(&self, access_token: &str) -> AppResult<ProviderUserInfo>;
-
-    /// Request-local token envelope: never a process-local side cache. Existing
-    /// built-in adapters retain their String methods through these defaults.
     async fn exchange_code_token(
         &self,
         code: &str,
         redirect_uri: &str,
-        _context: &OAuthExchangeContext,
-    ) -> AppResult<OAuthToken> {
-        let access_token = self.exchange_code(code, redirect_uri).await?;
-        Ok(OAuthToken {
-            extra: json!({"access_token":access_token}),
-            access_token,
-        })
-    }
-    async fn get_user_info_token(
-        &self,
-        token: &OAuthToken,
-        _context: &OAuthExchangeContext,
-    ) -> AppResult<ProviderUserInfo> {
-        self.get_user_info(&token.access_token).await
-    }
+        context: &OAuthExchangeContext,
+    ) -> AppResult<OAuthToken>;
     /// Separate network checkpoint lets HTTP handlers re-read approval between
     /// token, JWKS and UserInfo requests. The verified claims remain request-local.
     async fn verify_identity(
         &self,
         _token: &OAuthToken,
         _context: &OAuthExchangeContext,
-    ) -> AppResult<Option<Value>> {
+    ) -> AppResult<Option<VerifiedIdentity>> {
         Ok(None)
     }
     async fn get_user_info_verified(
         &self,
         token: &OAuthToken,
         context: &OAuthExchangeContext,
-        _identity: Option<Value>,
-    ) -> AppResult<ProviderUserInfo> {
-        self.get_user_info_token(token, context).await
-    }
+        identity: Option<VerifiedIdentity>,
+    ) -> AppResult<ProviderUserInfo>;
 
     /// Provider type name
     fn provider_type(&self) -> &str;
 }
+
+/// Only a verified OIDC exchange can construct this value. Ordinary OAuth
+/// providers do not have identity-token claims.
+pub struct VerifiedIdentity(pub(super) Value);
 
 // Deliberately no Debug implementation: provider token extras can contain
 // refresh tokens and other credentials that must never enter diagnostics.
@@ -589,6 +574,15 @@ pub struct OAuthToken {
     pub access_token: String,
     pub extra: Value,
 }
+impl From<String> for OAuthToken {
+    fn from(access_token: String) -> Self {
+        Self {
+            extra: json!({"access_token":access_token}),
+            access_token,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct OAuthExchangeContext {
     pub state: String,

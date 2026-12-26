@@ -79,15 +79,12 @@ pub async fn update_subscription(
 pub async fn delete_subscription(
     depot: &mut Depot,
     id: PathParam<String>,
-) -> AppResult<Json<serde_json::Value>> {
+) -> AppResult<StatusCode> {
     let pool = depot
         .get_typed::<Pool<Postgres>>()
         .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
         .clone();
 
     SubscriptionService::delete(&pool, &id).await?;
-    Ok(Json(serde_json::json!({
-        "status": "ok",
-        "msg": "Subscription deleted"
-    })))
+    Ok(StatusCode::NO_CONTENT)
 }

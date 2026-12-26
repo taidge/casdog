@@ -1,4 +1,3 @@
-use crate::diesel_pool::DieselPool;
 use salvo::oapi::endpoint;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
@@ -29,7 +28,7 @@ pub async fn list_applications(
     req: &mut Request,
 ) -> Result<Json<ApplicationListResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let app_service = AppService::new(pool);
@@ -71,7 +70,7 @@ pub async fn create_application(
         ));
     }
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let app_service = AppService::new(pool);
@@ -133,7 +132,7 @@ pub async fn get_application(
     id: PathParam<String>,
 ) -> Result<Json<ApplicationResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let app_service = AppService::new(pool);
@@ -160,7 +159,7 @@ pub async fn update_application(
     req: JsonBody<UpdateApplicationRequest>,
 ) -> Result<Json<ApplicationResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let app_service = AppService::new(pool);
@@ -178,20 +177,20 @@ pub async fn update_application(
         ("id" = String, Path, description = "Application ID")
     ),
     responses(
-        (status_code = 200, description = "Application deleted"),
+        (status_code = 204, description = "Application deleted"),
         (status_code = 404, description = "Application not found")
     )
 )]
 pub async fn delete_application(
     depot: &mut Depot,
     id: PathParam<String>,
-) -> Result<&'static str, AppError> {
+) -> Result<StatusCode, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let app_service = AppService::new(pool);
 
     app_service.delete(&id.into_inner()).await?;
-    Ok("Application deleted")
+    Ok(StatusCode::NO_CONTENT)
 }

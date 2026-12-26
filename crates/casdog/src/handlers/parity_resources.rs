@@ -4,12 +4,10 @@ use salvo::prelude::*;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-#[path = "../services/parity_marketplace_service.rs"]
-pub mod marketplace;
-#[path = "../services/parity_openclaw_service.rs"]
-pub mod openclaw;
-#[path = "../services/parity_resource_service.rs"]
-pub mod service;
+pub use crate::services::{
+    parity_marketplace_service as marketplace, parity_openclaw_service as openclaw,
+    parity_resource_service as service,
+};
 use service::{Kind, ListOptions, text};
 
 pub fn routes() -> Router {

@@ -1,7 +1,6 @@
 //! Casdoor credential vectors and real upload/add-user/login API regressions.
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     services::{password_service::PasswordService, user_import_service::parse_upload},
 };
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -251,12 +250,8 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
-        let service = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(diesel),
-        );
+        let service = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
         let owner = format!("imports-{}", uuid::Uuid::new_v4());
         let other = format!("imports-other-{}", uuid::Uuid::new_v4());
         let admin = uuid::Uuid::new_v4().to_string();
@@ -786,31 +781,22 @@ async fn import_rejects_ordinary_users_cross_tenant_rows_and_invalid_batches_wit
 
 #[tokio::test]
 #[ignore = "requires migrated disposable PostgreSQL"]
-async fn legacy_add_user_accepts_declared_hash_and_get_user_masked_update_preserves_credentials() {
+async fn profile_updates_preserve_imported_credentials() {
     let f = Fixture::new().await;
-    let mut response=TestClient::post("http://localhost/api/add-user").add_header("Authorization",format!("Bearer {}",f.token(true)),true).json(&json!({"owner":f.owner,"name":"legacy","displayName":"Legacy","password":DJANGO,"passwordType":"pbkdf2-django"})).send(&f.service).await;
-    assert_eq!(response.status_code, Some(StatusCode::OK));
-    let _: Value = response.take_json().await.unwrap();
-    let mut get = TestClient::get(format!(
-        "http://localhost/api/get-user?id={}/legacy",
-        f.owner
-    ))
-    .add_header("Authorization", format!("Bearer {}", f.token(true)), true)
-    .send(&f.service)
-    .await;
-    assert_eq!(get.status_code, Some(StatusCode::OK));
-    let mut masked: Value = get.take_json().await.unwrap();
-    assert_eq!(masked["data"]["password"], "***");
-    assert!(!masked.to_string().contains(DJANGO));
-    masked["data"]["displayName"] = json!("Updated");
-    let update = TestClient::post(format!(
-        "http://localhost/api/update-user?id={}/legacy",
-        f.owner
-    ))
-    .add_header("Authorization", format!("Bearer {}", f.token(true)), true)
-    .json(&masked["data"])
-    .send(&f.service)
-    .await;
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO users(id,owner,name,display_name,password_hash,password_type) VALUES ($1,$2,'legacy','Legacy',$3,'pbkdf2-django')").bind(&id).bind(&f.owner).bind(DJANGO).execute(&f.pool).await.unwrap();
+    let path = format!("http://localhost/api/users/{id}");
+    let mut read = TestClient::get(&path)
+        .bearer_auth(f.token(true))
+        .send(&f.service)
+        .await;
+    assert_eq!(read.status_code, Some(StatusCode::OK));
+    assert!(!read.take_string().await.unwrap().contains(DJANGO));
+    let update = TestClient::put(&path)
+        .bearer_auth(f.token(true))
+        .json(&json!({"display_name":"Updated"}))
+        .send(&f.service)
+        .await;
     assert_eq!(update.status_code, Some(StatusCode::OK));
     let (hash, kind): (String, String) = sqlx::query_as(
         "SELECT password_hash,password_type FROM users WHERE owner=$1 AND name='legacy'",

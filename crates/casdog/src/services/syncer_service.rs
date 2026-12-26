@@ -9,36 +9,21 @@ pub struct SyncerService;
 // Preserve the column labels expected by Syncer's explicit sqlx(rename) fields.
 const SYNCER_SELECT: &str = "SELECT id,owner,name,created_at,organization,\"type\",database_type,ssl_mode,host,port,\"user\",password,\"database\",\"table\",table_columns,affiliation_table,avatar_base_url,error_text,sync_interval,is_read_only,is_enabled FROM syncers";
 impl SyncerService {
-    pub async fn list(
-        pool: &PgPool,
-        owner: Option<&str>,
-        page: i64,
-        page_size: i64,
-    ) -> AppResult<(Vec<SyncerResponse>, i64)> {
-        Self::list_scoped(pool, owner, None, page, page_size).await
-    }
     pub async fn list_scoped(
         pool: &PgPool,
         owner: Option<&str>,
         organization: Option<&str>,
-        page: i64,
-        page_size: i64,
-    ) -> AppResult<(Vec<SyncerResponse>, i64)> {
-        if page < 1 || !(1..=1000).contains(&page_size) {
-            return Err(AppError::Validation("Invalid syncer pagination".into()));
-        }
-        let offset = (page - 1)
-            .checked_mul(page_size)
-            .ok_or_else(|| AppError::Validation("Syncer page overflow".into()))?;
-        let rows:Vec<Syncer>=sqlx::query_as(&format!("{SYNCER_SELECT} WHERE ($1::text IS NULL OR owner=$1) AND ($2::text IS NULL OR organization=$2) ORDER BY created_at DESC LIMIT $3 OFFSET $4"))
-            .bind(owner).bind(organization).bind(page_size).bind(offset).fetch_all(pool).await?;
-        let total =
-            sqlx::query_scalar("SELECT COUNT(*) FROM syncers WHERE ($1::text IS NULL OR owner=$1) AND ($2::text IS NULL OR organization=$2)")
-                .bind(owner)
-                .bind(organization)
-                .fetch_one(pool)
-                .await?;
-        Ok((rows.into_iter().map(Into::into).collect(), total))
+        query: crate::models::PageQuery,
+    ) -> AppResult<crate::models::Page<SyncerResponse>> {
+        let rows:Vec<Syncer>=sqlx::query_as(&format!("{SYNCER_SELECT} WHERE ($1::text IS NULL OR owner=$1) AND ($2::text IS NULL OR organization=$2)
+ AND ($3::timestamptz IS NULL OR (created_at,id)<($3,$4))
+ AND strpos(lower(concat_ws(' ',name,organization,owner,id)),lower($5))>0 ORDER BY created_at DESC,id DESC LIMIT $6"))
+ .bind(owner).bind(organization).bind(query.before).bind(&query.id).bind(&query.search).bind(query.limit+1).fetch_all(pool).await?;
+        Ok(
+            query.page(rows.into_iter().map(SyncerResponse::from).collect(), |v| {
+                (v.created_at, &v.id)
+            }),
+        )
     }
     pub async fn get_by_id(pool: &PgPool, id: &str) -> AppResult<SyncerResponse> {
         Ok(Self::get_by_id_internal(pool, id).await?.into())
@@ -70,7 +55,7 @@ impl SyncerService {
             .ok_or_else(|| AppError::NotFound("Syncer not found".into()))
     }
     pub(crate) async fn validate(conn: &mut PgConnection, s: &Syncer) -> AppResult<()> {
-        crate::handlers::parity_resources::service::identity(&s.owner, &s.name)?;
+        crate::services::parity_resource_service::identity(&s.owner, &s.name)?;
         if !(1..=65535).contains(&s.port)
             || !(1..=525600).contains(&s.sync_interval)
             || s.host.is_empty()
@@ -92,28 +77,17 @@ impl SyncerService {
                 "Syncer organization is unavailable".into(),
             ));
         }
-        if !matches!(
-            s.syncer_type.as_str(),
-            "Database"
-                | "LDAP"
-                | "Active Directory"
-                | "Keycloak"
-                | "SCIM"
-                | "Azure AD"
-                | "Google Workspace"
-        ) {
-            return Err(AppError::Validation("Unsupported syncer type".into()));
-        }
-        if !s.is_read_only && s.syncer_type != "Database" {
+        let source = s.source()?;
+        if !s.is_read_only && !source.writable() {
             return Err(AppError::Validation(
                 "LDAP, Active Directory, Keycloak, SCIM and cloud-directory writeback are unsupported; enable read-only synchronization"
                     .into(),
             ));
         }
-        if matches!(s.syncer_type.as_str(), "Azure AD" | "Google Workspace") {
+        if source.staged() {
             return super::syncer_cloud::CloudSource::validate(s);
         }
-        if s.syncer_type == "SCIM" {
+        if source == crate::models::syncer::Source::Scim {
             return super::syncer_scim::ScimSource::validate(s);
         }
         if s.database.as_deref().is_none_or(str::is_empty)
@@ -129,17 +103,8 @@ impl SyncerService {
         if s.syncer_type == "Active Directory" {
             crate::services::syncer_executor::SyncerExecutor::ad_columns(s)?;
         } else if s.syncer_type != "LDAP" {
-            if !matches!(
-                s.database_type
-                    .as_deref()
-                    .unwrap_or("postgres")
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "postgres" | "postgresql"
-            ) {
-                return Err(AppError::Validation(
-                    "Only PostgreSQL database sync is supported".into(),
-                ));
+            if super::syncer_mysql::is_mysql(s) {
+                super::syncer_mysql::validate(s)?;
             }
             crate::services::syncer_executor::SyncerExecutor::validate_columns(s)?;
         } else if s.table_columns.as_deref().is_some_and(|v| !v.is_empty()) {
@@ -297,7 +262,7 @@ impl SyncerService {
         sqlx::query("UPDATE syncers SET organization=$2,\"type\"=$3,database_type=$4,ssl_mode=$5,host=$6,port=$7,\"user\"=$8,password=$9,\"database\"=$10,\"table\"=$11,table_columns=$12,affiliation_table=$13,avatar_base_url=$14,sync_interval=$15,is_read_only=$16,is_enabled=$17 WHERE id=$1")
             .bind(id).bind(&row.organization).bind(&row.syncer_type).bind(&row.database_type).bind(&row.ssl_mode).bind(&row.host).bind(row.port).bind(&row.user).bind(&row.password).bind(&row.database).bind(&row.table_name).bind(&row.table_columns).bind(&row.affiliation_table).bind(&row.avatar_base_url).bind(row.sync_interval).bind(row.is_read_only).bind(row.is_enabled).execute(&mut *tx).await?;
         // Edits schedule a new run but cannot invalidate an in-flight lease.
-        sqlx::query("INSERT INTO syncer_runtime_state(syncer_id) VALUES($1) ON CONFLICT(syncer_id) DO UPDATE SET next_run_at=clock_timestamp()")
+        sqlx::query("INSERT INTO syncer_runtime_state(syncer_id) VALUES($1) ON CONFLICT(syncer_id) DO UPDATE SET next_run_at=clock_timestamp(), change_generation=syncer_runtime_state.change_generation+1")
             .bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(row.into())

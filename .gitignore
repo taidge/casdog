@@ -36,7 +36,6 @@ flycheck*
 
 # Frontend (Trunk/Glory/Sapid) in web/
 web/node_modules/
-web/Cargo.lock
 web/dist/
 web/target/
 crates/casdog/web-dist/

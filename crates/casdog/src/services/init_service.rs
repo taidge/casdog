@@ -14,45 +14,47 @@ impl InitService {
     /// built-in organization, admin user, application, certificate, permission,
     /// Casbin model, adapter, and enforcer records needed for first startup.
     pub async fn init_db(pool: &PgPool) -> AppResult<()> {
-        // Phase 1: Check if built-in org already has full seed data.
-        // The migration 001 inserts a minimal org row, but we need to check
-        // whether the rich seed data (account_items, etc.) has been applied.
-        // We use the presence of init_score > 0 as the indicator that the full
-        // init has run, since migration 001 only sets defaults (init_score = 0).
-        let fully_initialized: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM organizations WHERE name = 'built-in' AND init_score > 0)",
-        )
-        .fetch_one(pool)
-        .await?;
-
-        if fully_initialized {
-            tracing::info!("Database already initialized with seed data, skipping");
+        if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM seed_versions WHERE version=1)")
+            .fetch_one(pool)
+            .await?
+        {
             return Ok(());
         }
-
-        tracing::info!("Initializing database with built-in seed data...");
-
-        // Order matters: org first, then entities that reference it
-        Self::upsert_built_in_org(pool).await?;
-        Self::upsert_built_in_user(pool).await?;
-        Self::upsert_built_in_cert(pool).await?;
-        Self::upsert_built_in_app(pool).await?;
-        Self::upsert_built_in_permission(pool).await?;
-        Self::create_built_in_api_model(pool).await?;
-        Self::create_built_in_user_model(pool).await?;
-        Self::create_built_in_api_adapter(pool).await?;
-        Self::create_built_in_user_adapter(pool).await?;
-        Self::create_built_in_api_enforcer(pool).await?;
-        Self::create_built_in_user_enforcer(pool).await?;
-        Self::upsert_built_in_provider(pool).await?;
-
-        tracing::info!("Database initialization complete");
+        let missing_keys:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM certificates WHERE owner='admin' AND name='cert-built-in' AND certificate<>'' AND private_key<>'')").fetch_one(pool).await?;
+        let (hash, keys) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+            Ok((
+                UserService::hash_password("123")?,
+                missing_keys
+                    .then(|| CertService::generate_key_pair("RS256", 4096))
+                    .transpose()?,
+            ))
+        })
+        .await
+        .map_err(|e| crate::error::AppError::Internal(e.to_string()))??;
+        let mut tx = pool.begin().await?;
+        // Concurrent initializers wait on this unique key. A failed seed rolls
+        // back both the claim and every seed row.
+        if sqlx::query("INSERT INTO seed_versions(version) VALUES(1) ON CONFLICT DO NOTHING")
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 0
+        {
+            return Ok(());
+        }
+        Self::upsert_built_in_org(&mut tx).await?;
+        Self::upsert_built_in_user(&mut tx, &hash).await?;
+        if let Some(keys) = keys {
+            Self::upsert_built_in_cert(&mut tx, keys).await?;
+        }
+        Self::upsert_built_in_app(&mut tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
     // ─── Organization ───────────────────────────────────────────────
 
-    async fn upsert_built_in_org(pool: &PgPool) -> AppResult<()> {
+    async fn upsert_built_in_org(pool: &mut sqlx::PgConnection) -> AppResult<()> {
         let account_items = serde_json::json!([
             {"name": "Organization", "visible": true, "viewRule": "Public", "modifyRule": "Admin"},
             {"name": "ID", "visible": true, "viewRule": "Public", "modifyRule": "Immutable"},
@@ -135,14 +137,14 @@ impl InitService {
                 use_email_as_username = EXCLUDED.use_email_as_username,
                 enable_tour = EXCLUDED.enable_tour,
                 account_items = EXCLUDED.account_items,
-                updated_at = NOW()"#,
+                updated_at = NOW() WHERE organizations.id = 'org_default' AND organizations.updated_at = organizations.created_at"#,
         )
         .bind(Uuid::new_v4().to_string())
         .bind(&password_options)
         .bind(&country_codes)
         .bind(&languages)
         .bind(&account_items)
-        .execute(pool)
+        .execute(&mut *pool)
         .await?;
 
         tracing::info!("Created/updated built-in organization");
@@ -151,9 +153,10 @@ impl InitService {
 
     // ─── User ───────────────────────────────────────────────────────
 
-    async fn upsert_built_in_user(pool: &PgPool) -> AppResult<()> {
-        let password_hash = UserService::hash_password("123")?;
-
+    async fn upsert_built_in_user(
+        pool: &mut sqlx::PgConnection,
+        password_hash: &str,
+    ) -> AppResult<()> {
         sqlx::query(
             r#"INSERT INTO users (
                 id, owner, name, display_name, password_hash,
@@ -176,7 +179,7 @@ impl InitService {
             )
             ON CONFLICT (owner, name) DO UPDATE SET
                 display_name = EXCLUDED.display_name,
-                password_hash = EXCLUDED.password_hash,
+                password_hash = CASE WHEN users.register_type IS NULL THEN EXCLUDED.password_hash ELSE users.password_hash END,
                 user_type = EXCLUDED.user_type,
                 email = EXCLUDED.email,
                 phone = EXCLUDED.phone,
@@ -191,25 +194,27 @@ impl InitService {
                 ranking = EXCLUDED.ranking,
                 created_ip = EXCLUDED.created_ip,
                 properties = EXCLUDED.properties,
-                updated_at = NOW()"#,
+                updated_at = NOW() WHERE users.id='user_admin' AND users.password_hash='$argon2id$v=19$m=19456,t=2,p=1$bG9jYWxzYWx0MTIzNDU2$7j4yvNfOlvMYsPTQqEf3fvBLqkJRsZ5g5NvAIKJGGdY'"#,
         )
         .bind(Uuid::new_v4().to_string())
-        .bind(&password_hash)
-        .execute(pool)
+        .bind(password_hash)
+        .execute(&mut *pool)
         .await?;
 
-        tracing::info!("Created/updated built-in admin user (admin/123)");
         Ok(())
     }
 
     // ─── Certificate ────────────────────────────────────────────────
 
-    async fn upsert_built_in_cert(pool: &PgPool) -> AppResult<()> {
+    async fn upsert_built_in_cert(
+        pool: &mut sqlx::PgConnection,
+        (public_pem, private_pem): (String, String),
+    ) -> AppResult<()> {
         // Check if cert already exists with keys populated
         let existing: Option<(String, String)> = sqlx::query_as(
             "SELECT certificate, private_key FROM certificates WHERE owner = 'admin' AND name = 'cert-built-in'",
         )
-        .fetch_optional(pool)
+        .fetch_optional(&mut *pool)
         .await?;
 
         if let Some((cert, key)) = &existing {
@@ -218,9 +223,6 @@ impl InitService {
                 return Ok(());
             }
         }
-
-        // Generate a real RSA key pair for JWT signing
-        let (public_pem, private_pem) = CertService::generate_key_pair("RS256", 4096)?;
 
         sqlx::query(
             r#"INSERT INTO certificates (
@@ -239,7 +241,7 @@ impl InitService {
         .bind(Uuid::new_v4().to_string())
         .bind(&public_pem)
         .bind(&private_pem)
-        .execute(pool)
+        .execute(&mut *pool)
         .await?;
 
         tracing::info!("Created/updated built-in certificate (RS256 4096-bit)");
@@ -248,12 +250,12 @@ impl InitService {
 
     // ─── Application ────────────────────────────────────────────────
 
-    async fn upsert_built_in_app(pool: &PgPool) -> AppResult<()> {
+    async fn upsert_built_in_app(pool: &mut sqlx::PgConnection) -> AppResult<()> {
         // Check if application already exists
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM applications WHERE owner = 'admin' AND name = 'app-built-in')",
         )
-        .fetch_one(pool)
+        .fetch_one(&mut *pool)
         .await?;
 
         if exists {
@@ -292,7 +294,6 @@ impl InitService {
             {"name": "provider_captcha_default", "canSignUp": false, "canSignIn": false, "canUnlink": false, "prompted": false, "signupGroup": "", "rule": "None"},
         ]);
 
-        let mut tx = pool.begin().await?;
         sqlx::query(
             r#"INSERT INTO applications (
                 id, owner, name, display_name,
@@ -326,13 +327,13 @@ impl InitService {
         .bind(&signin_methods)
         .bind(&signin_items)
         .bind(&providers)
-        .execute(&mut *tx)
+        .execute(&mut *pool)
         .await?;
         let actor:Option<(String,String,String,bool)>=sqlx::query_as("SELECT id,owner,name,is_admin FROM users WHERE owner='built-in' AND name='admin' AND is_admin AND NOT is_deleted AND NOT is_forbidden")
-            .fetch_optional(&mut *tx).await?;
+            .fetch_optional(&mut *pool).await?;
         if let Some((id, owner, name, admin)) = actor {
             crate::services::key_credentials_service::mark_static_application_conn(
-                &mut tx,
+                &mut *pool,
                 &application_id,
                 &crate::hoops::authz::Principal {
                     application_identity: false,
@@ -344,278 +345,8 @@ impl InitService {
             )
             .await?;
         }
-        tx.commit().await?;
 
         tracing::info!("Created built-in application (client_id: {})", client_id);
-        Ok(())
-    }
-
-    // ─── Permission ─────────────────────────────────────────────────
-
-    async fn upsert_built_in_permission(pool: &PgPool) -> AppResult<()> {
-        // Permission model uses TEXT columns for resources/actions (not JSONB)
-        sqlx::query(
-            r#"INSERT INTO permissions (
-                id, owner, name, display_name, description,
-                resource_type, resources, actions, effect,
-                is_enabled,
-                created_at, updated_at
-            ) VALUES (
-                $1, 'built-in', 'permission-built-in', 'Built-in Permission', 'Built-in Permission',
-                'Application', 'app-built-in', 'Read,Write,Admin', 'Allow',
-                true,
-                NOW(), NOW()
-            )
-            ON CONFLICT (owner, name) DO NOTHING"#,
-        )
-        .bind(Uuid::new_v4().to_string())
-        .execute(pool)
-        .await?;
-
-        tracing::info!("Created built-in permission");
-        Ok(())
-    }
-
-    // ─── Casbin Models ──────────────────────────────────────────────
-
-    async fn create_built_in_api_model(pool: &PgPool) -> AppResult<()> {
-        let model_text = r#"[request_definition]
-r = subOwner, subName, method, urlPath, objOwner, objName
-
-[policy_definition]
-p = subOwner, subName, method, urlPath, objOwner, objName
-
-[role_definition]
-g = _, _
-
-[policy_effect]
-e = some(where (p.eft == allow))
-
-[matchers]
-m = (r.subOwner == p.subOwner || p.subOwner == "*") && \
-    (r.subName == p.subName || p.subName == "*" || r.subName != "anonymous" && p.subName == "!anonymous") && \
-    (r.method == p.method || p.method == "*") && \
-    (keyMatch2(r.urlPath, p.urlPath) || p.urlPath == "*") && \
-    (r.objOwner == p.objOwner || p.objOwner == "*") && \
-    (r.objName == p.objName || p.objName == "*") || \
-    (r.subOwner == r.objOwner && r.subName == r.objName)"#;
-
-        sqlx::query(
-            r#"INSERT INTO casbin_models (
-                id, owner, name, display_name, description,
-                model_text, is_enabled,
-                created_at, updated_at
-            ) VALUES (
-                $1, 'built-in', 'api-model-built-in', 'API Model', 'Built-in API authorization model',
-                $2, true,
-                NOW(), NOW()
-            )
-            ON CONFLICT (owner, name) DO NOTHING"#,
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(model_text)
-        .execute(pool)
-        .await?;
-
-        tracing::info!("Created built-in API Casbin model");
-        Ok(())
-    }
-
-    async fn create_built_in_user_model(pool: &PgPool) -> AppResult<()> {
-        let model_text = r#"[request_definition]
-r = sub, obj, act
-
-[policy_definition]
-p = sub, obj, act
-
-[role_definition]
-g = _, _
-
-[policy_effect]
-e = some(where (p.eft == allow))
-
-[matchers]
-m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act"#;
-
-        sqlx::query(
-            r#"INSERT INTO casbin_models (
-                id, owner, name, display_name, description,
-                model_text, is_enabled,
-                created_at, updated_at
-            ) VALUES (
-                $1, 'built-in', 'user-model-built-in', 'Built-in Model', 'Built-in user authorization model',
-                $2, true,
-                NOW(), NOW()
-            )
-            ON CONFLICT (owner, name) DO NOTHING"#,
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(model_text)
-        .execute(pool)
-        .await?;
-
-        tracing::info!("Created built-in user Casbin model");
-        Ok(())
-    }
-
-    // ─── Casbin Adapters ────────────────────────────────────────────
-
-    async fn create_built_in_api_adapter(pool: &PgPool) -> AppResult<()> {
-        sqlx::query(
-            r#"INSERT INTO casbin_adapters (
-                id, owner, name, display_name, description,
-                adapter_type, is_enabled,
-                created_at, updated_at
-            ) VALUES (
-                $1, 'built-in', 'api-adapter-built-in', 'API Adapter', 'Built-in API adapter (casbin_api_rule table)',
-                'database', true,
-                NOW(), NOW()
-            )
-            ON CONFLICT (owner, name) DO NOTHING"#,
-        )
-        .bind(Uuid::new_v4().to_string())
-        .execute(pool)
-        .await?;
-
-        tracing::info!("Created built-in API Casbin adapter");
-        Ok(())
-    }
-
-    async fn create_built_in_user_adapter(pool: &PgPool) -> AppResult<()> {
-        sqlx::query(
-            r#"INSERT INTO casbin_adapters (
-                id, owner, name, display_name, description,
-                adapter_type, is_enabled,
-                created_at, updated_at
-            ) VALUES (
-                $1, 'built-in', 'user-adapter-built-in', 'User Adapter', 'Built-in user adapter (casbin_user_rule table)',
-                'database', true,
-                NOW(), NOW()
-            )
-            ON CONFLICT (owner, name) DO NOTHING"#,
-        )
-        .bind(Uuid::new_v4().to_string())
-        .execute(pool)
-        .await?;
-
-        tracing::info!("Created built-in user Casbin adapter");
-        Ok(())
-    }
-
-    // ─── Casbin Enforcers ───────────────────────────────────────────
-
-    async fn create_built_in_api_enforcer(pool: &PgPool) -> AppResult<()> {
-        // We need the IDs of the model and adapter to create the enforcer FK references.
-        let model_id: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM casbin_models WHERE owner = 'built-in' AND name = 'api-model-built-in'",
-        )
-        .fetch_optional(pool)
-        .await?;
-
-        let adapter_id: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM casbin_adapters WHERE owner = 'built-in' AND name = 'api-adapter-built-in'",
-        )
-        .fetch_optional(pool)
-        .await?;
-
-        sqlx::query(
-            r#"INSERT INTO casbin_enforcers (
-                id, owner, name, display_name, description,
-                model_id, adapter_id, is_enabled,
-                created_at, updated_at
-            ) VALUES (
-                $1, 'built-in', 'api-enforcer-built-in', 'API Enforcer', 'Built-in API enforcer',
-                $2, $3, true,
-                NOW(), NOW()
-            )
-            ON CONFLICT (owner, name) DO NOTHING"#,
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(model_id)
-        .bind(adapter_id)
-        .execute(pool)
-        .await?;
-
-        tracing::info!("Created built-in API Casbin enforcer");
-        Ok(())
-    }
-
-    async fn create_built_in_user_enforcer(pool: &PgPool) -> AppResult<()> {
-        let model_id: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM casbin_models WHERE owner = 'built-in' AND name = 'user-model-built-in'",
-        )
-        .fetch_optional(pool)
-        .await?;
-
-        let adapter_id: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM casbin_adapters WHERE owner = 'built-in' AND name = 'user-adapter-built-in'",
-        )
-        .fetch_optional(pool)
-        .await?;
-
-        sqlx::query(
-            r#"INSERT INTO casbin_enforcers (
-                id, owner, name, display_name, description,
-                model_id, adapter_id, is_enabled,
-                created_at, updated_at
-            ) VALUES (
-                $1, 'built-in', 'user-enforcer-built-in', 'User Enforcer', 'Built-in user enforcer',
-                $2, $3, true,
-                NOW(), NOW()
-            )
-            ON CONFLICT (owner, name) DO NOTHING"#,
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(model_id)
-        .bind(adapter_id)
-        .execute(pool)
-        .await?;
-
-        tracing::info!("Created built-in user Casbin enforcer");
-        Ok(())
-    }
-
-    // ─── Providers ──────────────────────────────────────────────────
-
-    async fn upsert_built_in_provider(pool: &PgPool) -> AppResult<()> {
-        // Casdoor creates three built-in providers: captcha, balance, and dummy payment
-        let providers = [
-            (
-                "provider_captcha_default",
-                "Captcha Default",
-                "Captcha",
-                "Default",
-            ),
-            ("provider_balance", "Balance", "Payment", "Balance"),
-            (
-                "provider_payment_dummy",
-                "Dummy Payment",
-                "Payment",
-                "Dummy",
-            ),
-        ];
-
-        for (name, display_name, category, ptype) in providers {
-            sqlx::query(
-                r#"INSERT INTO providers (
-                    id, owner, name, display_name, category, type,
-                    created_at, updated_at
-                ) VALUES (
-                    $1, 'admin', $2, $3, $4, $5,
-                    NOW(), NOW()
-                )
-                ON CONFLICT (owner, name) DO NOTHING"#,
-            )
-            .bind(Uuid::new_v4().to_string())
-            .bind(name)
-            .bind(display_name)
-            .bind(category)
-            .bind(ptype)
-            .execute(pool)
-            .await?;
-        }
-
-        tracing::info!("Created built-in providers");
         Ok(())
     }
 }

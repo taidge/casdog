@@ -6,7 +6,7 @@ use crate::services::PaymentFlowService;
 use chrono::{DateTime, Utc};
 use salvo::prelude::*;
 use serde_json::{Value, json};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 
 pub fn routes() -> Router {
     Router::new()
@@ -47,17 +47,7 @@ fn admin(depot: &Depot) -> AppResult<Principal> {
 fn denied() -> AppError {
     AppError::Authorization("Operation is not permitted for this identity".into())
 }
-fn invalid(s: &str) -> AppError {
-    AppError::Validation(s.into())
-}
-fn string<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
-    v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
-}
-fn required(v: &Value, key: &str) -> AppResult<String> {
-    string(v, key)
-        .map(str::to_owned)
-        .ok_or_else(|| invalid(&format!("{key} is required")))
-}
+use crate::services::coupon_service::*;
 async fn body(req: &mut Request) -> AppResult<Value> {
     let bytes = req
         .payload()
@@ -117,120 +107,6 @@ fn pagination(req: &Request) -> (i64, i64) {
         .unwrap_or(1)
         .max(1);
     (size, (page - 1).saturating_mul(size))
-}
-fn coupon_view(row: Value) -> Value {
-    let mut data = row.get("data").cloned().unwrap_or_else(|| json!({}));
-    for (from, to) in [
-        ("id", "id"),
-        ("owner", "owner"),
-        ("name", "name"),
-        ("code", "code"),
-        ("used_count", "usedCount"),
-        ("created_at", "createdTime"),
-        ("updated_at", "updatedTime"),
-    ] {
-        data[to] = row[from].clone();
-    }
-    data
-}
-fn number(v: &Value, key: &str, default: f64) -> AppResult<f64> {
-    let n = match v.get(key) {
-        None | Some(Value::Null) => default,
-        Some(n) => n
-            .as_f64()
-            .ok_or_else(|| invalid("Numeric coupon field expected"))?,
-    };
-    if n.is_finite() && n >= 0.0 {
-        Ok(n)
-    } else {
-        Err(invalid("Amounts must be finite and non-negative"))
-    }
-}
-fn integer(v: &Value, key: &str) -> AppResult<i64> {
-    let n = match v.get(key) {
-        None | Some(Value::Null) => 0,
-        Some(n) => n
-            .as_i64()
-            .ok_or_else(|| invalid("Integer coupon limit expected"))?,
-    };
-    if n >= 0 {
-        Ok(n)
-    } else {
-        Err(invalid("Coupon limits cannot be negative"))
-    }
-}
-fn date(v: &Value, key: &str) -> AppResult<Option<DateTime<Utc>>> {
-    if v.get(key)
-        .is_some_and(|value| !value.is_null() && !value.is_string())
-    {
-        return Err(invalid("Coupon validity must be an RFC3339 string"));
-    }
-    string(v, key)
-        .map(|s| {
-            DateTime::parse_from_rfc3339(s)
-                .map(|t| t.with_timezone(&Utc))
-                .map_err(|_| invalid("Invalid coupon validity timestamp"))
-        })
-        .transpose()
-}
-fn coupon_config(mut value: Value) -> AppResult<Value> {
-    if !value.is_object() {
-        return Err(invalid("Coupon must be an object"));
-    }
-    for key in ["owner", "name", "code"] {
-        let s = required(&value, key)?;
-        if s.len() > 100 {
-            return Err(invalid("Coupon identity exceeds 100 bytes"));
-        }
-    }
-    let kind = string(&value, "discountType")
-        .unwrap_or("percentage")
-        .to_owned();
-    if !matches!(kind.as_str(), "percentage" | "fixed") {
-        return Err(invalid("Unknown discount type"));
-    }
-    let discount = number(&value, "discount", 0.0)?;
-    if kind == "percentage" && discount > 100.0 {
-        return Err(invalid("Percentage must not exceed 100"));
-    }
-    value["discountType"] = json!(kind);
-    value["discount"] = json!(discount);
-    for key in ["maxDiscount", "minOrderAmount"] {
-        value[key] = json!(number(&value, key, 0.0)?);
-    }
-    for key in ["quantity", "maxUsagePerUser"] {
-        value[key] = json!(integer(&value, key)?);
-    }
-    let scope = string(&value, "scope").unwrap_or("universal").to_owned();
-    if !matches!(scope.as_str(), "universal" | "product" | "user") {
-        return Err(invalid("Unknown coupon scope"));
-    }
-    value["scope"] = json!(scope);
-    for key in ["products", "users"] {
-        if value.get(key).is_none() {
-            value[key] = json!([]);
-        }
-        if !value[key]
-            .as_array()
-            .is_some_and(|a| a.iter().all(|v| v.as_str().is_some()))
-        {
-            return Err(invalid("Coupon scope lists must contain strings"));
-        }
-    }
-    let state = string(&value, "state").unwrap_or("Active").to_owned();
-    if !matches!(state.as_str(), "Active" | "Inactive" | "Expired") {
-        return Err(invalid("Unknown coupon state"));
-    }
-    value["state"] = json!(state);
-    if let (Some(start), Some(end)) = (date(&value, "startTime")?, date(&value, "expireTime")?) {
-        if start >= end {
-            return Err(invalid("Coupon expiration must follow start time"));
-        }
-    }
-    for key in ["id", "createdTime", "updatedTime", "usedCount"] {
-        value.as_object_mut().unwrap().remove(key);
-    }
-    Ok(value)
 }
 #[handler]
 pub async fn get_coupons(depot: &mut Depot, req: &mut Request) -> AppResult<Json<Value>> {
@@ -331,80 +207,13 @@ pub async fn delete_coupon(depot: &mut Depot, req: &mut Request) -> AppResult<Js
     }
     Ok(ok(json!(true)))
 }
-pub(crate) async fn coupon_discount(
-    tx: &mut Transaction<'_, Postgres>,
-    owner: &str,
-    code: &str,
-    user_id: &str,
-    user_name: &str,
-    products: &[String],
-    amount: f64,
-    currency: &str,
-) -> AppResult<(Value, f64)> {
-    let row: Value = sqlx::query_scalar(
-        "SELECT to_jsonb(t) FROM coupons t WHERE owner=$1 AND code=$2 FOR UPDATE",
-    )
-    .bind(owner)
-    .bind(code)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(|| invalid("Coupon code is invalid"))?;
-    let coupon = coupon_view(row.clone());
-    let now = Utc::now();
-    if string(&coupon, "state") != Some("Active")
-        || date(&coupon, "startTime")?.is_some_and(|t| t > now)
-        || date(&coupon, "expireTime")?.is_some_and(|t| t <= now)
-    {
-        return Err(invalid("Coupon is not active in this period"));
-    }
-    let (reserved, mine): (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*),COUNT(*) FILTER(WHERE user_id=$2) FROM coupon_usages WHERE coupon_id=$1",
-    )
-    .bind(required(&row, "id")?)
-    .bind(user_id)
-    .fetch_one(&mut **tx)
-    .await?;
-    let limit = integer(&coupon, "quantity")?;
-    let user_limit = integer(&coupon, "maxUsagePerUser")?;
-    if (limit > 0 && reserved >= limit) || (user_limit > 0 && mine >= user_limit) {
-        return Err(invalid("Coupon usage limit reached"));
-    }
-    let matches = |field: &str, needle: &str| {
-        coupon[field]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(needle)))
-    };
-    match string(&coupon, "scope") {
-        Some("universal") => {}
-        Some("user") if matches("users", user_name) || matches("users", user_id) => {}
-        Some("product") if products.iter().any(|p| matches("products", p)) => {}
-        _ => return Err(invalid("Coupon does not apply to this user/product")),
-    }
-    if amount < number(&coupon, "minOrderAmount", 0.0)?
-        || string(&coupon, "currency").is_some_and(|c| c != currency)
-    {
-        return Err(invalid("Coupon currency or minimum amount does not match"));
-    }
-    let rate = number(&coupon, "discount", 0.0)?;
-    let mut discount = if string(&coupon, "discountType") == Some("fixed") {
-        rate
-    } else {
-        amount * rate / 100.0
-    };
-    let max = number(&coupon, "maxDiscount", 0.0)?;
-    if max > 0.0 && string(&coupon, "discountType") == Some("percentage") {
-        discount = discount.min(max);
-    }
-    discount = ((discount.min(amount) * 100.0).round() / 100.0).min(amount);
-    Ok((coupon, discount))
-}
 #[handler]
 pub async fn validate_coupon(depot: &mut Depot, req: &mut Request) -> AppResult<Json<Value>> {
     let p = Principal::from_depot(depot)?;
     let b = body(req).await?;
     let owner = required(&b, "owner")?;
     scope(&p, Some(owner.clone()))?;
-    let amount = number(&b, "amount", 0.0)?;
+    let amount = crate::services::ProductService::validate_price(integer(&b, "amount")?, false)?;
     let products = b
         .get("products")
         .and_then(Value::as_array)
@@ -431,30 +240,11 @@ pub async fn validate_coupon(depot: &mut Depot, req: &mut Request) -> AppResult<
     .await?;
     tx.rollback().await?;
     Ok(ok(
-        json!({"coupon":{"name":coupon["name"],"displayName":coupon["displayName"],"discountType":coupon["discountType"],"discount":coupon["discount"],"maxDiscount":coupon["maxDiscount"],"scope":coupon["scope"]},"discount":discount}),
+        json!({"coupon":{"name":coupon["name"],"displayName":coupon["displayName"],"discountType":coupon["discountType"],"discount":coupon["discount"],"maxDiscount":coupon["maxDiscount"],"scope":coupon["scope"]},"discount":discount,"discount_cents":discount}),
     ))
 }
 // Resolve and lock checkout configuration on the caller's transaction. A second
 // pool acquisition here can deadlock a correctly configured single-connection pool.
-async fn checkout_configuration(
-    tx: &mut Transaction<'_, Postgres>,
-    table: &str,
-    reference: &str,
-    owner: &str,
-) -> AppResult<Value> {
-    if !matches!(table, "plans" | "pricings" | "roles") {
-        return Err(invalid("Invalid checkout configuration"));
-    }
-    let value: Option<Value> = if let Some((reference_owner, name)) = reference.split_once('/') {
-        sqlx::query_scalar(&format!("SELECT to_jsonb(t) FROM {table} t WHERE owner=$1 AND name=$2 AND is_deleted=false FOR SHARE"))
-            .bind(reference_owner).bind(name).fetch_optional(&mut **tx).await?
-    } else {
-        sqlx::query_scalar(&format!("SELECT to_jsonb(t) FROM {table} t WHERE (id=$1 OR (owner=$2 AND name=$1)) AND is_deleted=false ORDER BY(id=$1) DESC LIMIT 1 FOR SHARE"))
-            .bind(reference).bind(owner).fetch_optional(&mut **tx).await?
-    };
-    value.ok_or_else(|| AppError::NotFound("Checkout configuration not found".into()))
-}
-
 #[handler]
 pub async fn buy_product(depot: &mut Depot, req: &mut Request) -> AppResult<Json<Value>> {
     let p = Principal::from_depot(depot)?;
@@ -467,7 +257,7 @@ pub async fn buy_product(depot: &mut Depot, req: &mut Request) -> AppResult<Json
         .query::<String>("customPrice")
         .filter(|s| !s.is_empty())
         .map(|s| {
-            s.parse::<f64>()
+            s.parse::<i64>()
                 .map_err(|_| invalid("customPrice must be a valid amount"))
         })
         .transpose()?;
@@ -496,182 +286,30 @@ pub async fn buy_product(depot: &mut Depot, req: &mut Request) -> AppResult<Json
     if required(&provider, "owner")? != owner || string(&provider, "category") != Some("Payment") {
         return Err(denied());
     }
-    let mut tx = pool.begin().await?;
-    let product: Value=sqlx::query_scalar("SELECT to_jsonb(p) FROM products p WHERE id=$1 AND owner=$2 AND is_deleted=false FOR UPDATE")
-        .bind(required(&initial_product,"id")?).bind(&owner).fetch_one(&mut *tx).await?;
-    let is_recharge = product["is_recharge"] == true;
-    let stock = product["quantity"].as_i64().unwrap_or(0);
-    if stock == 0 && !is_recharge {
-        return Err(invalid("Product is out of stock"));
-    }
-    if string(&product, "state").is_some_and(|s| {
-        !matches!(
-            s.to_ascii_lowercase().as_str(),
-            "active" | "published" | "on sale"
-        )
-    }) {
-        return Err(invalid("Product is not for sale"));
-    }
-    let currency = string(&product, "currency").unwrap_or("USD");
-    let name = required(&product, "name")?;
-    let mut amount = number(&product, "price", 0.0)?;
-    let mut plan_id: Option<String> = None;
-    let mut pricing_id: Option<String> = None;
-    let mut plan_name: Option<String> = None;
-    let mut pricing_name: Option<String> = None;
-    let mut role_id: Option<String> = None;
-    let mut period: Option<String> = None;
-    if let (Some(pricing_ref), Some(plan_ref)) = (pricing_ref, plan_ref) {
-        if is_recharge || custom_price.is_some_and(|v| v != 0.0) {
-            return Err(invalid(
-                "Subscription checkout cannot contain a recharge amount",
-            ));
-        }
-        let plan = checkout_configuration(&mut tx, "plans", &plan_ref, &owner).await?;
-        let pricing = checkout_configuration(&mut tx, "pricings", &pricing_ref, &owner).await?;
-        if required(&plan, "owner")? != owner || required(&pricing, "owner")? != owner {
-            return Err(denied());
-        }
-        if plan["is_enabled"] != true || pricing["is_enabled"] != true {
-            return Err(invalid("Plan or pricing is disabled"));
-        }
-        crate::services::pricing_access_service::PricingAccessService::ensure_allowed_conn(
-            &mut tx,
-            &required(&pricing, "id")?,
-            &required(&user, "id")?,
-            &owner,
-        )
-        .await?;
-        let pid = required(&plan, "id")?;
-        let pname = required(&plan, "name")?;
-        if string(&product, "plan_id") != Some(pid.as_str()) {
-            return Err(invalid("This product does not sell the selected plan"));
-        }
-        let allowed: Vec<String> = serde_json::from_str(string(&pricing, "plans").unwrap_or("[]"))
-            .map_err(|_| invalid("Pricing plans must be an array of plan references"))?;
-        if !allowed
-            .iter()
-            .any(|r| r == &pid || r == &pname || r == &format!("{owner}/{pname}"))
-        {
-            return Err(invalid("The selected plan does not belong to this pricing"));
-        }
-        if !string(&plan, "currency")
-            .unwrap_or("USD")
-            .eq_ignore_ascii_case(currency)
-        {
-            return Err(invalid("Plan and product currencies differ"));
-        }
-        let selected_period = req
-            .query::<String>("period")
-            .unwrap_or_else(|| "monthly".into())
-            .to_ascii_lowercase();
-        amount = match selected_period.as_str() {
-            "monthly" => number(&plan, "price_per_month", 0.0)?,
-            "yearly" => number(&plan, "price_per_year", 0.0)?,
-            _ => return Err(invalid("period must be monthly or yearly")),
-        };
-        if let Some(role_ref) = string(&plan, "role") {
-            let role = checkout_configuration(&mut tx, "roles", role_ref, &owner).await?;
-            if required(&role, "owner")? != owner {
-                return Err(denied());
-            }
-            if role["is_enabled"] != true {
-                return Err(invalid("The plan role is disabled"));
-            }
-            role_id = Some(required(&role, "id")?);
-        }
-        let suspended: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM subscriptions WHERE owner=$1 AND user_id=$2 AND plan_id=$3 AND is_deleted=false AND lower(state)='suspended')")
-            .bind(&owner).bind(required(&user,"id")?).bind(&pid).fetch_one(&mut *tx).await?;
-        if suspended {
-            return Err(invalid("This plan subscription is suspended"));
-        }
-        let lifetime: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM subscriptions WHERE owner=$1 AND user_id=$2 AND plan_id=$3 AND pricing_id=$4 AND is_deleted=false AND lower(state)='active' AND start_date<=clock_timestamp() AND end_date IS NULL)")
-            .bind(&owner).bind(required(&user,"id")?).bind(&pid).bind(required(&pricing,"id")?).fetch_one(&mut *tx).await?;
-        if lifetime {
-            return Err(invalid(
-                "An active lifetime subscription already covers this plan",
-            ));
-        }
-        plan_id = Some(pid);
-        plan_name = Some(pname);
-        pricing_id = Some(required(&pricing, "id")?);
-        pricing_name = Some(required(&pricing, "name")?);
-        period = Some(selected_period);
-    } else if is_recharge {
-        if string(&product, "plan_id").is_some() {
-            return Err(invalid("A recharge product cannot sell a plan"));
-        }
-        amount = custom_price.ok_or_else(|| invalid("customPrice is required for recharge"))?;
-        let cents = crate::services::ProductService::validate_price(amount, true)?;
-        let options: Vec<f64> = serde_json::from_value(product["recharge_options"].clone())
-            .map_err(|_| invalid("Invalid recharge options"))?;
-        let options = options
-            .into_iter()
-            .map(|v| crate::services::ProductService::validate_price(v, true))
-            .collect::<AppResult<Vec<_>>>()?;
-        if product["disable_custom_recharge"] == true && !options.contains(&cents) {
-            return Err(invalid("Select one of the configured recharge amounts"));
-        }
-        if req
-            .query::<String>("couponCode")
-            .is_some_and(|s| !s.is_empty())
-        {
-            return Err(invalid("Recharge purchases cannot use coupons"));
-        }
-        let provider_type = string(&provider, "type")
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .replace([' ', '-', '_'], "");
-        if provider_type == "balance" {
-            return Err(invalid("Recharge requires an external payment provider"));
-        }
-        PaymentFlowService::validate_balance_currency(&user, currency)?;
-    } else {
-        if string(&product, "plan_id").is_some() {
-            return Err(invalid("This product requires pricingName and planName"));
-        }
-        if custom_price.is_some_and(|v| v != 0.0) {
-            return Err(invalid(
-                "A custom amount is only supported for recharge products",
-            ));
-        }
-    }
-    crate::services::ProductService::validate_price(amount, is_recharge)?;
-    let order_id = uuid::Uuid::new_v4().to_string();
-    let order_name = format!("buy-{}", &order_id[..12]);
-    let discount = if let Some(code) = req.query::<String>("couponCode").filter(|s| !s.is_empty()) {
-        Some(
-            coupon_discount(
-                &mut tx,
-                &owner,
-                &code,
-                &required(&user, "id")?,
-                &required(&user, "name")?,
-                &[name.clone(), format!("{owner}/{name}")],
-                amount,
-                currency,
-            )
-            .await?,
-        )
-    } else {
-        None
+    use crate::services::cart_service::{CartItemInput, CartService};
+    let buyer = Principal {
+        id: required(&user, "id")?,
+        name: required(&user, "name")?,
+        owner: owner.clone(),
+        admin: false,
+        application_identity: false,
     };
-    let price = amount - discount.as_ref().map(|(_, d)| *d).unwrap_or(0.0);
-    if !price.is_finite() || price < 0.0 {
-        return Err(invalid("Invalid checkout amount"));
-    }
-    let cents = crate::services::ProductService::validate_price(price, is_recharge)?;
-    sqlx::query("INSERT INTO orders(id,owner,name,display_name,product_name,product_display_name,quantity,price,currency,state,\"user\",provider,plan_name,pricing_name) VALUES($1,$2,$3,$4,$5,$4,1,$6,$7,'Created',$8,$9,$10,$11)")
- .bind(&order_id).bind(&owner).bind(&order_name).bind(string(&product,"display_name").unwrap_or(&name)).bind(&name).bind(price).bind(currency).bind(required(&user,"name")?).bind(required(&provider,"id")?).bind(&plan_name).bind(&pricing_name).execute(&mut *tx).await?;
-    if is_recharge || plan_id.is_some() {
-        sqlx::query("INSERT INTO order_benefits(order_id,kind,user_id,amount_cents,plan_id,pricing_id,period,role_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
-            .bind(&order_id).bind(if is_recharge {"recharge"} else {"plan"}).bind(required(&user,"id")?).bind(cents)
-            .bind(&plan_id).bind(&pricing_id).bind(&period).bind(&role_id).execute(&mut *tx).await?;
-    }
-    if let Some((coupon, amount)) = &discount {
-        sqlx::query("INSERT INTO coupon_usages(id,coupon_id,user_id,order_id,amount) VALUES($1,$2,$3,$4,$5)").bind(uuid::Uuid::new_v4().to_string()).bind(required(coupon,"id")?).bind(required(&user,"id")?).bind(&order_id).bind(amount).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
+    let input = CartItemInput {
+        product_id: required(&initial_product, "id")?,
+        quantity: 1,
+        plan_name: plan_ref,
+        pricing_name: pricing_ref,
+        period: req.query("period"),
+        custom_price,
+    };
+    let order_id = CartService::place_items(
+        &pool,
+        &buyer,
+        vec![input],
+        Some(&required(&provider, "id")?),
+        req.query::<String>("couponCode").as_deref(),
+    )
+    .await?;
     let result = PaymentFlowService::start_order_payment(
         &pool,
         &order_id,
@@ -687,9 +325,7 @@ pub async fn buy_product(depot: &mut Depot, req: &mut Request) -> AppResult<Json
             json!({"status":"ok","data":result.payment,"data2":result.attach_info,"order":result.order,"payUrl":result.pay_url,"autoPaid":result.auto_paid}),
         )),
         Err(error) => {
-            // A remote transport error can leave a durable pending checkout.
-            // Its verified notification or explicit cancellation resolves it.
-            sqlx::query("UPDATE orders SET state='Failed',error_text=$2,updated_at=NOW() WHERE id=$1 AND state='Created' AND (payment_id IS NULL OR payment_id='')").bind(&order_id).bind(error.to_string()).execute(&pool).await?;
+            PaymentFlowService::fail_unstarted_order(&pool, &order_id).await?;
             Err(error)
         }
     }

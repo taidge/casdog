@@ -16,8 +16,8 @@ fn input(item: &Value) -> Value {
 
 fn money(cents: &Value, currency: &Value) -> String {
     format!(
-        "{:.2} {}",
-        cents.as_i64().unwrap_or_default() as f64 / 100.0,
+        "{} {}",
+        super::store::decimal(cents.as_i64().unwrap_or_default()),
         currency.as_str().unwrap_or("")
     )
 }

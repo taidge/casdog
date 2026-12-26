@@ -10,21 +10,6 @@ use crate::error::{AppError, AppResult};
 
 /// Payload sent to webhook endpoints when entity changes occur.
 ///
-/// Handlers construct this after a successful create/update/delete and pass it
-/// to [`WebhookExecutor::fire`].
-///
-/// ```ignore
-/// WebhookExecutor::fire(&pool, WebhookPayload {
-///     event: "user.created".to_string(),
-///     action: "create".to_string(),
-///     entity_type: "user".to_string(),
-///     entity_id: user.id.clone(),
-///     entity_name: user.name.clone(),
-///     owner: user.owner.clone(),
-///     timestamp: chrono::Utc::now().to_rfc3339(),
-///     data: serde_json::to_value(&user).unwrap_or_default(),
-/// }).await;
-/// ```
 #[derive(Debug, Serialize, serde::Deserialize, Clone)]
 pub struct WebhookPayload {
     /// Fully-qualified event name, e.g. "user.created", "update-user".
@@ -53,16 +38,11 @@ pub struct WebhookPayload {
 /// needs in order to deliver a notification.
 #[derive(Debug, sqlx::FromRow)]
 struct WebhookInfo {
-    id: String,
-    owner: String,
-    name: String,
+    allow_private: bool,
     url: String,
     method: String,
     content_type: String,
     headers: Option<String>, // JSON — either `["H: V", ...]` or `[{"name":"H","value":"V"}, ...]`
-    events: Option<String>,  // JSON array of event type strings
-    organization: String,
-    is_user_extended: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -153,171 +133,69 @@ fn compute_hmac_sha256(key: &[u8], data: &[u8]) -> String {
 // WebhookExecutor
 // ---------------------------------------------------------------------------
 
-/// Fires HTTP webhooks when entity mutations happen.
-///
-/// The executor is intentionally **fire-and-forget**: [`fire`](Self::fire)
-/// spawns a Tokio task so the calling handler is never blocked.  Errors are
-/// logged via `tracing` and do not propagate to the HTTP response.
+/// Delivers committed outbox rows. Receivers deduplicate using X-Webhook-Id.
 pub struct WebhookExecutor;
 
 impl WebhookExecutor {
     // -------------------------------------------------------------------
-    // Public entry point
-    // -------------------------------------------------------------------
-
-    /// Spawn a background task that delivers matching webhooks for `payload`.
-    ///
-    /// This method returns immediately — it does **not** wait for the HTTP
-    /// requests to complete.
-    pub async fn fire(pool: &PgPool, payload: WebhookPayload) {
-        let pool = pool.clone();
-        tokio::spawn(async move {
-            if let Err(e) = Self::execute_webhooks(&pool, &payload).await {
-                tracing::error!(event = %payload.event, "Webhook execution error: {:?}", e);
-            }
-        });
-    }
-
-    // -------------------------------------------------------------------
-    // Core orchestration
-    // -------------------------------------------------------------------
-
-    /// Find every matching webhook and deliver the payload to each one.
-    async fn execute_webhooks(pool: &PgPool, payload: &WebhookPayload) -> AppResult<()> {
-        let webhooks = Self::find_matching_webhooks(pool, &payload.owner, &payload.event).await?;
-
-        if webhooks.is_empty() {
-            tracing::debug!(
-                event = %payload.event,
-                owner = %payload.owner,
-                "No matching webhooks found"
-            );
-            return Ok(());
-        }
-
-        for webhook in &webhooks {
-            let event_id = uuid::Uuid::new_v4().to_string();
-            sqlx::query("INSERT INTO webhook_events(id,owner,name,organization,webhook_id,event,payload) VALUES($1,$2,$1,$3,$4,$5,$6)")
-                .bind(&event_id).bind(&webhook.owner).bind(&payload.owner).bind(&webhook.id)
-                .bind(&payload.event).bind(serde_json::to_value(payload).map_err(|e| AppError::Internal(e.to_string()))?)
-                .execute(pool).await?;
-            let result = Self::replay_event(pool, &event_id).await?;
-            if result.get("state").and_then(serde_json::Value::as_str) == Some("Failed") {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                Self::replay_event(pool, &event_id).await?;
+    pub async fn run_once(pool: &PgPool) -> AppResult<usize> {
+        let ids:Vec<String>=sqlx::query_scalar(
+            "SELECT id FROM webhook_events WHERE next_attempt_at<=now() ORDER BY next_attempt_at,id LIMIT 32"
+        ).fetch_all(pool).await?;
+        let mut count = 0;
+        for id in ids {
+            match Self::deliver(pool, &id, false).await {
+                Ok(_) => count += 1,
+                Err(AppError::Conflict(_)) => {}
+                Err(err) => tracing::warn!(%id,%err,"Webhook delivery failed"),
             }
         }
-
-        Ok(())
+        Ok(count)
     }
-
-    /// Retry one persisted delivery. The compare-and-set claim prevents concurrent
-    /// replays; a process interrupted during delivery can be retried after two minutes.
     pub async fn replay_event(pool: &PgPool, event_id: &str) -> AppResult<serde_json::Value> {
+        Self::deliver(pool, event_id, true).await
+    }
+    async fn deliver(pool: &PgPool, event_id: &str, manual: bool) -> AppResult<serde_json::Value> {
         let event: serde_json::Value =
             sqlx::query_scalar("SELECT to_jsonb(t) FROM webhook_events t WHERE id=$1")
                 .bind(event_id)
                 .fetch_optional(pool)
                 .await?
                 .ok_or_else(|| AppError::NotFound("Webhook event not found".into()))?;
-        let webhook_id = event["webhook_id"]
-            .as_str()
-            .ok_or_else(|| AppError::Validation("Event webhook is missing".into()))?;
-        let webhook: WebhookInfo=sqlx::query_as("SELECT id,owner,name,url,method,content_type,headers,events,organization,is_user_extended FROM webhooks WHERE id=$1 AND is_enabled=true")
-            .bind(webhook_id).fetch_optional(pool).await?
-            .ok_or_else(|| AppError::Validation("Webhook no longer exists or is disabled".into()))?;
-        if event["owner"].as_str() != Some(webhook.owner.as_str()) {
-            return Err(AppError::Authorization("Webhook owner changed".into()));
-        }
-        let payload: WebhookPayload = serde_json::from_value(event["payload"].clone())
-            .map_err(|_| AppError::Validation("Stored webhook payload is invalid".into()))?;
-        if event["organization"].as_str() != Some(payload.owner.as_str()) {
-            return Err(AppError::Authorization(
-                "Event organization does not match payload".into(),
-            ));
-        }
-        let claimed=sqlx::query("UPDATE webhook_events SET state='Retrying',attempts=attempts+1,updated_at=NOW() WHERE id=$1 AND (state<>'Retrying' OR updated_at<NOW()-INTERVAL '2 minutes')")
-            .bind(event_id).execute(pool).await?;
-        if claimed.rows_affected() != 1 {
-            return Err(AppError::Conflict(
-                "Webhook replay already in progress".into(),
-            ));
-        }
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let (state, status, response, error) =
-            match Self::send_webhook(&client, &webhook, &payload).await {
-                Ok((status, body)) if (200..300).contains(&status) => {
-                    ("Success", Some(i32::from(status)), Some(body), None)
-                }
-                Ok((status, body)) => (
-                    "Failed",
-                    Some(i32::from(status)),
-                    Some(body),
-                    Some(format!("Webhook returned HTTP {status}")),
-                ),
-                Err(error) => ("Failed", None, None, Some(error)),
-            };
-        sqlx::query_scalar("UPDATE webhook_events SET state=$2,status_code=$3,response_body=$4,error_text=$5,updated_at=NOW() WHERE id=$1 RETURNING to_jsonb(webhook_events)")
-            .bind(event_id).bind(state).bind(status).bind(response).bind(error).fetch_one(pool).await.map_err(AppError::from)
-    }
-
-    // -------------------------------------------------------------------
-    // Query matching webhooks
-    // -------------------------------------------------------------------
-
-    /// Fetch all enabled webhooks whose `events` array contains `event` and
-    /// whose `owner` or `organization` matches the payload owner.
-    ///
-    /// The `events` column is a JSON-encoded string array, e.g.
-    /// `["signup","login","update-user"]`.  We use a `LIKE` check against the
-    /// serialised text which is simple and sufficient — the event names are
-    /// short well-known tokens that won't produce false-positive substring
-    /// matches in practice.
-    async fn find_matching_webhooks(
-        pool: &PgPool,
-        owner: &str,
-        event: &str,
-    ) -> AppResult<Vec<WebhookInfo>> {
-        let rows: Vec<WebhookInfo> = sqlx::query_as(
-            r#"
-            SELECT id, owner, name, url, method, content_type,
-                   headers, events, organization, is_user_extended
-            FROM webhooks
-            WHERE is_enabled = true
-              AND (owner = $1 OR organization = $1 OR owner = 'admin')
-              AND (events IS NULL OR events::text LIKE '%' || $2 || '%')
-            "#,
-        )
-        .bind(owner)
-        .bind(event)
-        .fetch_all(pool)
-        .await?;
-
-        // Second pass: exact match inside the JSON array.
-        // The SQL LIKE is a coarse pre-filter; here we deserialise and
-        // confirm the event is actually present as a discrete array element.
-        let matched: Vec<WebhookInfo> = rows
-            .into_iter()
-            .filter(|w| {
-                match &w.events {
-                    None => true, // NULL events means "match everything"
-                    Some(raw) => {
-                        if let Ok(events) = serde_json::from_str::<Vec<String>>(raw) {
-                            events.iter().any(|e| e == event)
-                        } else {
-                            // Unparseable — skip this webhook.
-                            false
-                        }
-                    }
-                }
-            })
-            .collect();
-
-        Ok(matched)
+        let attempt:i32=sqlx::query_scalar("UPDATE webhook_events SET state='Retrying',attempts=attempts+1,updated_at=now(),next_attempt_at=now()+interval '2 minutes'
+            WHERE id=$1 AND ($2 OR next_attempt_at<=now()) AND (state<>'Retrying' OR updated_at<=now()-interval '2 minutes') RETURNING attempts")
+            .bind(event_id).bind(manual).fetch_optional(pool).await?.ok_or_else(||AppError::Conflict("Event is not due or already claimed".into()))?;
+        let send = async {
+            let webhook:WebhookInfo=sqlx::query_as("SELECT url,method,content_type,headers,coalesce(url=approved_private_url,false) AS allow_private FROM webhooks WHERE id=$1 AND owner=$2 AND organization=$3 AND is_enabled")
+                .bind(event["webhook_id"].as_str()).bind(event["owner"].as_str()).bind(event["organization"].as_str())
+                .fetch_optional(pool).await.map_err(|_|"Cannot read webhook")?.ok_or("Webhook disabled or no longer in scope")?;
+            let payload: WebhookPayload = serde_json::from_value(event["payload"].clone())
+                .map_err(|_| "Invalid persisted payload")?;
+            if event["organization"] != payload.owner {
+                return Err("Organization changed".to_string());
+            }
+            let url = reqwest::Url::parse(&webhook.url).map_err(|_| "Invalid webhook URL")?;
+            let client = super::system_gap_service::client(&url, webhook.allow_private)
+                .await
+                .map_err(|_| "Webhook destination unavailable")?;
+            Self::send_webhook(&client, &webhook, &payload, event_id).await
+        };
+        let (state, status, response, error) = match send.await {
+            Ok((status, body)) if (200..300).contains(&status) => {
+                ("Success", Some(i32::from(status)), Some(body), None)
+            }
+            Ok((status, body)) => (
+                "Failed",
+                Some(i32::from(status)),
+                Some(body),
+                Some(format!("Webhook returned HTTP {status}")),
+            ),
+            Err(error) => ("Failed", None, None, Some(error)),
+        };
+        sqlx::query_scalar("UPDATE webhook_events SET state=$2,status_code=$3,response_body=$4,error_text=$5,updated_at=NOW(),
+            next_attempt_at=CASE WHEN $2='Failed' AND attempts<6 THEN NOW()+make_interval(secs=>5*(1<<attempts)) END
+            WHERE id=$1 AND attempts=$6 AND state='Retrying' RETURNING to_jsonb(webhook_events)")
+            .bind(event_id).bind(state).bind(status).bind(response).bind(error).bind(attempt).fetch_one(pool).await.map_err(AppError::from)
     }
 
     // -------------------------------------------------------------------
@@ -332,6 +210,7 @@ impl WebhookExecutor {
         client: &reqwest::Client,
         webhook: &WebhookInfo,
         payload: &WebhookPayload,
+        event_id: &str,
     ) -> Result<(u16, String), String> {
         let body =
             serde_json::to_string(payload).map_err(|e| format!("Serialization error: {}", e))?;
@@ -346,7 +225,8 @@ impl WebhookExecutor {
 
         let mut request = client
             .request(method, &webhook.url)
-            .header("Content-Type", &webhook.content_type);
+            .header("Content-Type", &webhook.content_type)
+            .header("X-Webhook-Id", event_id);
 
         // HMAC-SHA256 signature.
         //

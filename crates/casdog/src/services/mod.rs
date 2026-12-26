@@ -32,8 +32,8 @@ pub mod saml_service;
 pub mod session_service;
 pub mod site_service;
 pub mod spnego_service;
-pub mod syncer_service;
 pub mod syncer_network_service;
+pub mod syncer_service;
 pub mod token_service;
 pub mod user_service;
 pub mod verification_service;
@@ -113,8 +113,21 @@ pub mod provider_configuration_service;
 pub mod provider_network_service;
 pub mod runtime_settings_service;
 pub mod subscription_renewal_service;
+pub mod syncer_mysql;
 pub mod syncer_scim;
 pub mod telemetry_service;
 pub mod wechat_flow;
 
 pub mod syncer_cloud;
+
+pub mod syncer_cloud_stage;
+
+pub mod coupon_service;
+pub mod device_service;
+pub mod mcp_service;
+pub mod money;
+pub mod parity_marketplace_service;
+pub mod parity_openclaw_service;
+pub mod parity_resource_service;
+pub mod storage_service;
+pub mod transcript_service;

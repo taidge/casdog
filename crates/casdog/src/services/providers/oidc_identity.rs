@@ -1,7 +1,7 @@
 //! OIDC public-key identity validation. Unverified JWT payloads never become profiles.
 use crate::error::{AppError, AppResult};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{
     Deserialize, Deserializer,
     de::{self, MapAccess, SeqAccess, Visitor},
@@ -87,6 +87,7 @@ pub fn supported_alg(name: &str) -> Option<Algorithm> {
         "PS384" => Some(Algorithm::PS384),
         "PS512" => Some(Algorithm::PS512),
         "ES256" => Some(Algorithm::ES256),
+        "ES384" => Some(Algorithm::ES384),
         _ => None,
     }
 }
@@ -134,19 +135,28 @@ fn public_key(key: &Value, alg: &str) -> AppResult<DecodingKey> {
             DecodingKey::from_rsa_components(string(key, "n")?, string(key, "e")?)
                 .map_err(|_| invalid())
         }
-        (Some("EC"), "ES256") => {
-            if key["crv"].as_str() != Some("P-256") {
+        (Some("EC"), "ES256" | "ES384") => {
+            let (curve, size) = if alg == "ES384" {
+                ("P-384", 48)
+            } else {
+                ("P-256", 32)
+            };
+            if key["crv"].as_str() != Some(curve) {
                 return Err(invalid());
             }
-            let x = component(key, "x", 32)?;
-            let y = component(key, "y", 32)?;
-            if x.len() != 32 || y.len() != 32 {
+            let x = component(key, "x", size)?;
+            let y = component(key, "y", size)?;
+            if x.len() != size || y.len() != size {
                 return Err(invalid());
             }
             let mut point = vec![4];
             point.extend(x);
             point.extend(y);
-            p256::PublicKey::from_sec1_bytes(&point).map_err(|_| invalid())?;
+            if alg == "ES384" {
+                p384::PublicKey::from_sec1_bytes(&point).map_err(|_| invalid())?;
+            } else {
+                p256::PublicKey::from_sec1_bytes(&point).map_err(|_| invalid())?;
+            }
             DecodingKey::from_ec_components(string(key, "x")?, string(key, "y")?)
                 .map_err(|_| invalid())
         }
@@ -296,7 +306,7 @@ pub fn verify(
             return Err(invalid());
         }
         let digest = match algorithm {
-            Algorithm::RS384 | Algorithm::PS384 => {
+            Algorithm::RS384 | Algorithm::PS384 | Algorithm::ES384 => {
                 sha2::Sha384::digest(access_token.as_bytes()).to_vec()
             }
             Algorithm::RS512 | Algorithm::PS512 => {
@@ -314,4 +324,88 @@ pub fn verify(
         }
     }
     Ok(claims)
+}
+
+fn invalid_client() -> AppError {
+    AppError::Validation("Invalid OAuth private-key client credential".into())
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssertionCredential {
+    private_key: String,
+    algorithm: String,
+    kid: Option<String>,
+}
+fn signer(raw: &str) -> AppResult<(AssertionCredential, EncodingKey, Algorithm)> {
+    use rsa::{pkcs8::DecodePrivateKey, traits::PublicKeyParts};
+    if raw.len() > 65536 {
+        return Err(invalid_client());
+    }
+    // Reuse the JOSE duplicate-member guard; never surface key parser errors.
+    let credential: AssertionCredential =
+        serde_json::from_value(strict_json(raw.as_bytes()).map_err(|_| invalid_client())?)
+            .map_err(|_| invalid_client())?;
+    if credential.private_key.is_empty()
+        || credential.private_key.len() > 32768
+        || credential
+            .kid
+            .as_deref()
+            .is_some_and(|v| v.is_empty() || v.len() > 256 || v.chars().any(char::is_control))
+    {
+        return Err(invalid_client());
+    }
+    let algorithm = supported_alg(&credential.algorithm).ok_or_else(invalid_client)?;
+    let key = match algorithm {
+        Algorithm::RS256
+        | Algorithm::RS384
+        | Algorithm::RS512
+        | Algorithm::PS256
+        | Algorithm::PS384
+        | Algorithm::PS512 => {
+            let key = rsa::RsaPrivateKey::from_pkcs8_pem(&credential.private_key)
+                .map_err(|_| invalid_client())?;
+            key.validate().map_err(|_| invalid_client())?;
+            if !(2048..=8192).contains(&key.n().bits()) || key.e().bits() > 32 {
+                return Err(invalid_client());
+            }
+            EncodingKey::from_rsa_pem(credential.private_key.as_bytes())
+                .map_err(|_| invalid_client())?
+        }
+        Algorithm::ES256 => {
+            p256::SecretKey::from_pkcs8_pem(&credential.private_key)
+                .map_err(|_| invalid_client())?;
+            EncodingKey::from_ec_pem(credential.private_key.as_bytes())
+                .map_err(|_| invalid_client())?
+        }
+        Algorithm::ES384 => {
+            p384::SecretKey::from_pkcs8_pem(&credential.private_key)
+                .map_err(|_| invalid_client())?;
+            EncodingKey::from_ec_pem(credential.private_key.as_bytes())
+                .map_err(|_| invalid_client())?
+        }
+        _ => return Err(invalid_client()),
+    };
+    Ok((credential, key, algorithm))
+}
+pub fn validate_client_credential(raw: &str) -> AppResult<String> {
+    let (c, _, _) = signer(raw)?;
+    Ok(c.algorithm)
+}
+/// A private key is never a shared secret to post to a token endpoint. Refuse
+/// method changes that would accidentally export a retained signing credential.
+pub fn contains_private_credential(raw: &str) -> bool {
+    raw.contains("-----BEGIN PRIVATE KEY-----")
+        || raw.contains("-----BEGIN RSA PRIVATE KEY-----")
+        || raw.contains("-----BEGIN EC PRIVATE KEY-----")
+        || serde_json::from_str::<Value>(raw).is_ok_and(|v| v.get("private_key").is_some())
+}
+pub fn client_assertion(raw: &str, client_id: &str, endpoint: &str) -> AppResult<String> {
+    if client_id.is_empty() || client_id.len() > 2048 || client_id.chars().any(char::is_control) {
+        return Err(invalid_client());
+    }
+    let (credential, key, algorithm) = signer(raw)?;
+    let mut header = Header::new(algorithm);
+    header.kid = credential.kid;
+    let now = chrono::Utc::now().timestamp();
+    jsonwebtoken::encode(&header,&serde_json::json!({"iss":client_id,"sub":client_id,"aud":endpoint,"iat":now,"exp":now+120,"jti":uuid::Uuid::new_v4().to_string()}),&key).map_err(|_|invalid_client())
 }

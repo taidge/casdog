@@ -79,6 +79,14 @@ impl ResourceService {
     }
 
     pub async fn create(pool: &PgPool, req: CreateResourceRequest) -> AppResult<ResourceResponse> {
+        Self::insert(pool, req, None).await
+    }
+
+    pub(crate) async fn insert(
+        pool: &PgPool,
+        req: CreateResourceRequest,
+        reserved: Option<String>,
+    ) -> AppResult<ResourceResponse> {
         if req.name.is_empty() || req.name.len() > 1024 || req.file_name.chars().count() > 255 {
             return Err(AppError::Validation(
                 "Resource name must contain 1–1024 bytes and filename at most 255 characters"
@@ -86,7 +94,9 @@ impl ResourceService {
             ));
         }
 
-        let id = Uuid::new_v4().to_string();
+        let managed = reserved.is_some();
+        let id = reserved.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let mut tx = pool.begin().await?;
         let now = chrono::Utc::now();
 
         sqlx::query(
@@ -111,9 +121,11 @@ impl ResourceService {
         .bind(req.file_size)
         .bind(&req.url)
         .bind(&req.description)
-        .execute(pool)
-        .await?;
-
+        .execute(&mut *tx).await?;
+        if managed {
+            super::storage_service::publish_upload(&mut tx, &id).await?;
+        }
+        tx.commit().await?;
         Self::get_by_id(pool, &id).await
     }
 
@@ -139,16 +151,25 @@ impl ResourceService {
         Self::get_by_id(pool, id).await
     }
 
-    pub async fn delete(pool: &PgPool, id: &str) -> AppResult<()> {
-        let result = sqlx::query("DELETE FROM resources WHERE id = $1")
-            .bind(id)
-            .execute(pool)
-            .await?;
-
+    pub async fn delete(
+        pool: &PgPool,
+        id: &str,
+        principal: &crate::hoops::authz::Principal,
+    ) -> AppResult<()> {
+        // The AFTER DELETE trigger schedules cleanup only for uploaded objects.
+        let result = sqlx::query(
+            "DELETE FROM resources WHERE id=$1 AND ($2 OR (owner=$3 AND ($4 OR user_id=$5)))",
+        )
+        .bind(id)
+        .bind(principal.global_admin())
+        .bind(&principal.owner)
+        .bind(principal.admin)
+        .bind(&principal.id)
+        .execute(pool)
+        .await?;
         if result.rows_affected() == 0 {
-            return Err(AppError::NotFound("Resource not found".to_string()));
+            return Err(AppError::NotFound("Resource unavailable".into()));
         }
-
         Ok(())
     }
 }

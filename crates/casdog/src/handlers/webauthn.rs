@@ -11,7 +11,6 @@ use webauthn_rs::prelude::{
     PublicKeyCredential, RequestChallengeResponse, Url,
 };
 
-use crate::diesel_pool::DieselPool;
 use crate::error::{AppError, AppResult};
 use crate::models::{Application, Organization, User};
 use crate::services::auth_service::Claims;
@@ -154,7 +153,7 @@ pub async fn signup_begin(
     req: &mut Request,
 ) -> AppResult<Json<WebauthnBeginResponse>> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let pg_pool = depot

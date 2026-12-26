@@ -1,7 +1,6 @@
 //! Shared PostgreSQL queues make reconciliation and renewals safe across server
 //! replicas. Provider calls keep PaymentFlowService's separate 45-second lease
 //! and original idempotency keys even if a queue worker dies or its lease ends.
-use super::subscription_renewal_service::SubscriptionRenewalService;
 use crate::error::AppResult;
 use crate::services::PaymentFlowService;
 use crate::services::providers::payment_provider::PaymentProvider;
@@ -72,22 +71,5 @@ impl PaymentReconcileScheduler {
         // charging or creating another order. Fulfillment already committed.
         sqlx::query("UPDATE subscription_renewal_work w SET state=CASE WHEN lower(o.state)='paid' THEN 'paid' ELSE 'failed' END,last_error=NULL,updated_at=NOW() FROM orders o WHERE w.order_id=o.id AND w.state='action_required' AND lower(o.state) IN ('paid','failed','canceled','cancelled','timeout','expired')").execute(pool).await?;
         Ok(count)
-    }
-
-    pub async fn start_scheduler(pool: PgPool, interval: std::time::Duration) {
-        let mut ticker = tokio::time::interval(interval.max(std::time::Duration::from_secs(1)));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticker.tick().await;
-            if let Err(error) = SubscriptionRenewalService::run_once(&pool, 20).await {
-                tracing::warn!("Subscription renewal tick failed: {}", error);
-            }
-            if let Err(error) = Self::run_once(&pool, 20).await {
-                tracing::warn!("Payment reconciliation tick failed: {}", error);
-            }
-            if pool.is_closed() {
-                break;
-            }
-        }
     }
 }

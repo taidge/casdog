@@ -97,7 +97,7 @@ fn signed_in(app: AppState) -> Element {
                     } else {
                         format!(
                             "{} {}",
-                            product["price"],
+                            major(&product["price"]),
                             product["currency"].as_str().unwrap_or("USD")
                         )
                     };
@@ -145,15 +145,15 @@ fn signed_in(app: AppState) -> Element {
                     let pay_url = order["pay_url"].as_str().unwrap_or_default().to_string();
                     let summary = format!(
                         "{title} · {} {} · {state}",
-                        order["price"],
+                        major(&order["price"]),
                         order["currency"].as_str().unwrap_or("USD")
                     );
                     let line_rows = each(scope.cage(values(&order,"lines")))
                         .key(|line| line["id"].as_str().unwrap_or_default().to_string())
-                        .seed(|line| label(&format!("{} × {} · {:.2} {}",
+                        .seed(|line| label(&format!("{} × {} · {} {}",
                             line["quantity"].as_i64().unwrap_or(1),
                             line["display_name"].as_str().or(line["product_name"].as_str()).unwrap_or("Product"),
-                            line["amount_cents"].as_i64().unwrap_or_default() as f64/100.0,
+                            major(&line["amount_cents"]),
                             line["currency"].as_str().unwrap_or("USD"))));
                     stack((
                         label(&summary),
@@ -236,7 +236,7 @@ fn signed_in(app: AppState) -> Element {
                 let owned = purchases.get();
                 format!(
                     "Wallet balance: {} {}",
-                    owned["wallet"]["balance"],
+                    major(&owned["wallet"]["balance"]),
                     owned["wallet"]["currency"].as_str().unwrap_or("")
                 )
             }),
@@ -370,10 +370,21 @@ fn checkout(
         let period = scope.cage("monthly".to_string());
         let amounts: Vec<(String, String)> = values(&product, "recharge_options")
             .iter()
-            .filter_map(|value| value.as_f64())
-            .map(|amount| (amount.to_string(), amount.to_string()))
+            .filter(|value| value.is_i64())
+            .map(|amount| (amount.to_string(), major(amount)))
             .collect();
-        let amount = scope.cage(amounts.first().map(|a| a.0.clone()).unwrap_or_default());
+        let option = scope.cage(amounts.first().map(|a| a.0.clone()).unwrap_or_default());
+        let amount = scope.cage(String::new());
+        scope.effect(move || {
+            amount.set(
+                option
+                    .get()
+                    .parse::<i64>()
+                    .ok()
+                    .map(decimal)
+                    .unwrap_or_default(),
+            )
+        });
         let coupon = scope.cage(String::new());
         let title = api::item_title(&product);
         let plan_ref = plan
@@ -382,11 +393,11 @@ fn checkout(
             .map(str::to_owned);
         let monthly = plan
             .as_ref()
-            .map(|p| format!("{:.2}", p["price_per_month"].as_f64().unwrap_or(0.0)))
+            .map(|p| major(&p["price_per_month"]))
             .unwrap_or_default();
         let yearly = plan
             .as_ref()
-            .map(|p| format!("{:.2}", p["price_per_year"].as_f64().unwrap_or(0.0)))
+            .map(|p| major(&p["price_per_year"]))
             .unwrap_or_default();
         let currency = product["currency"].as_str().unwrap_or("USD").to_string();
         let cart_product = product.clone();
@@ -404,7 +415,7 @@ fn checkout(
             })}),
             when(scope.bond(move || recharge),move || {let amounts=amounts.clone();widget(move |scope| {
                 stack((
-                    select(scope,"Recharge option",amount,amounts.clone()),
+                    select(scope,"Recharge option",option,amounts.clone()),
                     when(scope.bond(move || allow_custom),move ||widget(move |scope|field(scope,"Recharge amount",amount).build(scope))),
                 )).build(scope)
             })}),
@@ -418,7 +429,7 @@ fn checkout(
                         if pricing.get().is_empty() { return Err("No enabled pricing is available for this plan.".into()); }
                         parameters.extend([("planName".into(),plan["id"].as_str().unwrap_or_default().to_string()),("pricingName".into(),pricing.get()),("period".into(),period.get())]);
                     }
-                    if recharge { parameters.push(("customPrice".into(),amount.get())); }
+                    if recharge { parameters.push(("customPrice".into(),minor(&amount.get())?.to_string())); }
                     if !coupon.get().is_empty() {parameters.push(("couponCode".into(),coupon.get()));}
                     let query=parameters.iter().map(|(key,value)|format!("{}={}",query_component(key),query_component(value))).collect::<Vec<_>>().join("&");
                     let result=app.request("POST",&format!("/api/buy-product?{query}"),None).await;
@@ -441,8 +452,7 @@ fn checkout(
                         item["planName"]=plan["id"].clone();item["pricingName"]=serde_json::json!(pricing.get());
                     }
                     if recharge {
-                        let price: f64=amount.get().parse().map_err(|_|"Select a valid recharge amount.")?;
-                        if !price.is_finite() || price<=0.0 {return Err("Select a valid recharge amount.".into());}
+                        let price=minor(&amount.get())?;
                         item["customPrice"]=serde_json::json!(price);
                     }
                     crate::pages::cart::add(app,item).await
@@ -484,16 +494,9 @@ fn renewal(
         let id = subscription["id"].as_str().unwrap_or_default().to_string();
         let stop = id.clone();
         let enabled = subscription["renewal"]["enabled"] == true;
-        let quoted = subscription["renewal_quote"]["amount"].as_f64();
-        let quote = quoted
-            .filter(|value| value.is_finite() && *value >= 0.0 && *value <= 9_000_000_000_000.0)
-            .and_then(|value| {
-                let cents = value * 100.0;
-                (cents - cents.round())
-                    .abs()
-                    .le(&0.00001)
-                    .then_some(cents.round() as i64)
-            });
+        let quote = subscription["renewal_quote"]["amount"]
+            .as_i64()
+            .filter(|v| (0..=900_000_000_000_000).contains(v));
         let currency = subscription["renewal_quote"]["currency"]
             .as_str()
             .unwrap_or("USD")
@@ -507,7 +510,7 @@ fn renewal(
         );
         let cap = subscription["renewal"]["max_amount_cents"]
             .as_i64()
-            .map(|value| format!("{:.2}", value as f64 / 100.0))
+            .map(|value| decimal(value))
             .unwrap_or_default();
         let status = if enabled {
             format!(
@@ -527,7 +530,7 @@ fn renewal(
                 let id=id.clone();let currency=currency.clone();widget(move |scope| {
                     let id=id.clone();let currency=currency.clone();
                     stack((
-                        label(&format!("Current renewal price: {} {currency}",quote.map(|value|format!("{:.2}",value as f64/100.0)).unwrap_or("Unavailable".into()))),
+                        label(&format!("Current renewal price: {} {currency}",quote.map(|value|decimal(value)).unwrap_or("Unavailable".into()))),
                         label("Balance renewals charge your wallet up to this agreed price each period. Other gateways require you to complete checkout. You can disable future renewals here."),
                         sapid::checkbox().name("I authorize renewal at this price").checked(consent).on_checked_change(move |value|consent.set(value)),
                         action(scope,"Enable renewal",busy,message,move || {let id=id.clone();let currency=currency.clone();async move {
@@ -547,4 +550,39 @@ fn renewal(
             })}),
         )).build(scope)
     }))
+}
+
+pub(super) fn decimal(value: i64) -> String {
+    let cents = value.unsigned_abs();
+    format!(
+        "{}{}.{:02}",
+        if value < 0 { "-" } else { "" },
+        cents / 100,
+        cents % 100
+    )
+}
+fn major(value: &Value) -> String {
+    value
+        .as_i64()
+        .map(decimal)
+        .unwrap_or_else(|| "Unavailable".into())
+}
+fn minor(value: &str) -> std::result::Result<i64, String> {
+    let invalid = || "Enter a positive amount with at most two decimal places.".to_string();
+    let (a, b) = value.split_once('.').unwrap_or((value, ""));
+    if b.len() > 2 || !a.bytes().chain(b.bytes()).all(|n| n.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    format!("{a}{b:0<2}")
+        .parse::<i64>()
+        .ok()
+        .filter(|n| (1..=900_000_000_000_000).contains(n))
+        .ok_or_else(invalid)
+}
+#[test]
+fn exact_store_amounts() {
+    assert_eq!(minor("10.5").unwrap(), 1050);
+    assert_eq!(decimal(-1), "-0.01");
+    assert_eq!(minor("0.29").unwrap(), 29);
+    assert!(minor("1.005").is_err());
 }

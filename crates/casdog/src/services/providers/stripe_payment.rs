@@ -127,7 +127,7 @@ impl StripePaymentProvider {
             amount,
         ) {
             (Some("complete"), Some("paid"), _) => "Paid",
-            (Some("complete"), Some("no_payment_required"), Some(0.0)) => "Paid",
+            (Some("complete"), Some("no_payment_required"), Some(0)) => "Paid",
             (Some("expired"), Some("unpaid"), _) => "Timeout",
             _ => "Pending",
         };
@@ -266,51 +266,27 @@ impl StripePaymentProvider {
 /// The local ledger stores hundredths. Three-decimal currencies need a separate
 /// precision migration and are rejected explicitly, never guessed as cents.
 fn stripe_charge_scale(currency: &str) -> AppResult<(i64, bool)> {
-    if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_alphabetic()) {
+    let whole = crate::services::money::quantum(currency)? == 100;
+    let api_hundredths = matches!(currency.to_ascii_uppercase().as_str(), "ISK" | "UGX");
+    Ok((if whole && !api_hundredths { 1 } else { 100 }, whole))
+}
+
+fn stripe_amount_to_minor(amount: i64, currency: &str) -> AppResult<i64> {
+    let (scale, whole) = stripe_charge_scale(currency)?;
+    crate::services::ProductService::validate_price(amount, false)?;
+    if whole && amount % 100 != 0 {
         return Err(AppError::Validation(
-            "Stripe currency must be a three-letter code".into(),
+            "Fractional amount for whole-unit currency".into(),
         ));
     }
-    match currency.to_ascii_uppercase().as_str() {
-        "BHD"|"IQD"|"JOD"|"KWD"|"LYD"|"OMR"|"TND"=>Err(AppError::Validation("Three-decimal Stripe currencies are not supported by the current two-decimal account ledger".into())),
-        "BIF"|"CLP"|"DJF"|"GNF"|"JPY"|"KMF"|"KRW"|"MGA"|"PYG"|"RWF"|"VND"|"VUV"|"XAF"|"XOF"|"XPF"=>Ok((1,true)),
-        // Both currencies require API values ending in 00, despite having no
-        // fractional major units. HUF/TWD remain ordinary two-decimal charges;
-        // their whole-unit restrictions apply only to payouts.
-        "ISK"|"UGX"=>Ok((100,true)),
-        _=>Ok((100,false)),
-    }
+    Ok(if scale == 1 { amount / 100 } else { amount })
 }
-
-fn stripe_amount_to_minor(amount: f64, currency: &str) -> AppResult<i64> {
-    let (scale, whole) = stripe_charge_scale(currency)?;
-    let minor = amount * scale as f64;
-    if !amount.is_finite()
-        || !(0.0..=9_000_000_000_000.0).contains(&amount)
-        || (whole && (amount.round() - amount).abs() > 0.000001)
-        || (minor.round() - minor).abs() > 0.000001
-    {
-        return Err(AppError::Validation(format!(
-            "Amount cannot be represented exactly in Stripe {} charge units",
-            currency.to_ascii_uppercase()
-        )));
-    }
-    Ok(minor.round() as i64)
-}
-
-fn stripe_amount_from_minor(minor: i64, currency: &str) -> AppResult<f64> {
-    let (scale, whole) = stripe_charge_scale(currency)?;
-    if minor < 0 || (whole && minor % scale != 0) {
-        return Err(AppError::Authentication(
-            "Stripe notification contains an invalid fractional or negative amount".into(),
-        ));
-    }
-    let amount = minor as f64 / scale as f64;
-    if amount > 9_000_000_000_000.0 {
-        return Err(AppError::Authentication(
-            "Stripe notification amount exceeds the supported ledger range".into(),
-        ));
-    }
+fn stripe_amount_from_minor(minor: i64, currency: &str) -> AppResult<i64> {
+    let (scale, _) = stripe_charge_scale(currency)?;
+    let amount = minor
+        .checked_mul(100 / scale)
+        .ok_or_else(|| AppError::Validation("Amount overflow".into()))?;
+    stripe_amount_to_minor(amount, currency)?;
     Ok(amount)
 }
 

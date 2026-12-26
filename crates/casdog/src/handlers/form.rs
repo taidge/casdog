@@ -72,18 +72,12 @@ pub async fn update_form(
 }
 
 #[endpoint(tags("Form"), summary = "Delete form")]
-pub async fn delete_form(
-    depot: &mut Depot,
-    id: PathParam<String>,
-) -> AppResult<Json<serde_json::Value>> {
+pub async fn delete_form(depot: &mut Depot, id: PathParam<String>) -> AppResult<StatusCode> {
     let pool = depot
         .get_typed::<Pool<Postgres>>()
         .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
         .clone();
 
     FormService::delete(&pool, &id).await?;
-    Ok(Json(serde_json::json!({
-        "status": "ok",
-        "msg": "Form deleted"
-    })))
+    Ok(StatusCode::NO_CONTENT)
 }

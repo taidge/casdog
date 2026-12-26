@@ -1,7 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     hoops::{AutoSigninFilter, JwtAuth, OptionalJwtAuth, authz::Principal},
     models::{User, UserResponse},
     services::{
@@ -209,7 +208,6 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
         let id = || uuid::Uuid::new_v4().to_string();
         let owner = format!("key-{}", uuid::Uuid::new_v4().simple());
         let foreign = format!("key-other-{}", uuid::Uuid::new_v4().simple());
@@ -258,15 +256,12 @@ impl Fixture {
             .fetch_one(&pool)
             .await
             .unwrap();
-        let admin_token = AuthService::new(UserService::new(diesel.clone()))
+        let admin_token = AuthService::new(UserService::new(pool.clone()))
             .generate_token(&UserResponse::from(admin_user))
             .unwrap();
         let make = || {
-            Service::new(casdog::routes::create_router()).hoop(
-                salvo::affix_state::AffixList::new()
-                    .inject(pool.clone())
-                    .inject(diesel.clone()),
-            )
+            Service::new(casdog::routes::create_router())
+                .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()))
         };
         let service = make();
         let other = make();

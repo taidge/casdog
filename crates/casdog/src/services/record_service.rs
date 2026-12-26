@@ -2,9 +2,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use crate::models::{
-    CreateRecordRequest, Record, RecordFilterRequest, RecordResponse, UpdateRecordRequest,
-};
+use crate::models::{Record, RecordFilterRequest, RecordResponse};
 
 pub struct RecordService;
 
@@ -193,87 +191,6 @@ impl RecordService {
         .ok_or_else(|| AppError::NotFound("Record not found".to_string()))?;
 
         Ok(record.into())
-    }
-
-    pub async fn create(pool: &PgPool, req: CreateRecordRequest) -> AppResult<RecordResponse> {
-        let id = Uuid::new_v4().to_string();
-        let now = chrono::Utc::now();
-
-        sqlx::query(
-            r#"
-            INSERT INTO records (id, owner, name, created_at, organization, client_ip, "user",
-                                 method, request_uri, action, object, is_triggered)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, false)
-            "#,
-        )
-        .bind(&id)
-        .bind(&req.owner)
-        .bind(&req.name)
-        .bind(now)
-        .bind(&req.organization)
-        .bind(&req.client_ip)
-        .bind(&req.user)
-        .bind(&req.method)
-        .bind(&req.request_uri)
-        .bind(&req.action)
-        .bind(&req.object)
-        .execute(pool)
-        .await?;
-
-        Self::get_by_id(pool, &id).await
-    }
-
-    pub async fn update(
-        pool: &PgPool,
-        id: &str,
-        req: UpdateRecordRequest,
-    ) -> AppResult<RecordResponse> {
-        let result = sqlx::query(
-            r#"
-            UPDATE records
-            SET owner = $2,
-                name = $3,
-                organization = $4,
-                client_ip = $5,
-                "user" = $6,
-                method = $7,
-                request_uri = $8,
-                action = $9,
-                object = $10
-            WHERE id = $1
-            "#,
-        )
-        .bind(id)
-        .bind(&req.owner)
-        .bind(&req.name)
-        .bind(&req.organization)
-        .bind(&req.client_ip)
-        .bind(&req.user)
-        .bind(&req.method)
-        .bind(&req.request_uri)
-        .bind(&req.action)
-        .bind(&req.object)
-        .execute(pool)
-        .await?;
-
-        if result.rows_affected() == 0 {
-            return Err(AppError::NotFound("Record not found".to_string()));
-        }
-
-        Self::get_by_id(pool, id).await
-    }
-
-    pub async fn delete(pool: &PgPool, id: &str) -> AppResult<()> {
-        let result = sqlx::query("DELETE FROM records WHERE id = $1")
-            .bind(id)
-            .execute(pool)
-            .await?;
-
-        if result.rows_affected() == 0 {
-            return Err(AppError::NotFound("Record not found".to_string()));
-        }
-
-        Ok(())
     }
 
     /// Create a record for an API action (for audit logging)

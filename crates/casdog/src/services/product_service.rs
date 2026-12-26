@@ -84,7 +84,10 @@ impl ProductService {
     pub async fn create(pool: &PgPool, req: CreateProductRequest) -> AppResult<ProductResponse> {
         let id = Uuid::new_v4().to_string();
         let now = chrono::Utc::now();
-        Self::validate_price(req.price.unwrap_or(0.0), false)?;
+        super::money::check(
+            req.currency.as_deref().unwrap_or("USD"),
+            req.price.unwrap_or(0),
+        )?;
         let plan_id = Self::validate_configuration(
             pool,
             &req.owner,
@@ -110,7 +113,7 @@ impl ProductService {
         .bind(&req.image)
         .bind(&req.detail)
         .bind(&req.currency.unwrap_or_else(|| "USD".to_string()))
-        .bind(req.price.unwrap_or(0.0))
+        .bind(req.price.unwrap_or(0))
         .bind(req.quantity.unwrap_or(-1))
         .bind(&req.tag)
         .bind(&req.state.unwrap_or_else(|| "active".to_string()))
@@ -133,7 +136,13 @@ impl ProductService {
     ) -> AppResult<ProductResponse> {
         let now = chrono::Utc::now();
         let existing = Self::get_by_id(pool, id).await?;
-        Self::validate_price(req.price.unwrap_or(existing.price), false)?;
+        super::money::check(
+            req.currency
+                .as_deref()
+                .or(existing.currency.as_deref())
+                .unwrap_or("USD"),
+            req.price.unwrap_or(existing.price),
+        )?;
         let options = req.recharge_options.clone().unwrap_or_else(|| {
             serde_json::from_value(existing.recharge_options.clone()).unwrap_or_default()
         });
@@ -187,25 +196,18 @@ impl ProductService {
         Self::get_by_id(pool, id).await
     }
 
-    pub fn validate_price(amount: f64, positive: bool) -> AppResult<i64> {
-        if !amount.is_finite()
-            || amount < 0.0
-            || (positive && amount == 0.0)
-            || amount > 9_000_000_000_000.0
-            || ((amount * 100.0).round() - amount * 100.0).abs() > 0.000001
-        {
-            return Err(AppError::Validation(
-                "Amounts must use cents and be within the supported range".into(),
-            ));
+    pub fn validate_price(amount: i64, positive: bool) -> AppResult<i64> {
+        if !(i64::from(positive)..=super::money::LIMIT).contains(&amount) {
+            return Err(AppError::Validation("Invalid price in minor units".into()));
         }
-        Ok((amount * 100.0).round() as i64)
+        Ok(amount)
     }
 
     async fn validate_configuration(
         pool: &PgPool,
         owner: &str,
         recharge: bool,
-        options: &[f64],
+        options: &[i64],
         plan: Option<&str>,
     ) -> AppResult<Option<String>> {
         for &amount in options {

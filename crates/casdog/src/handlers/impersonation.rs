@@ -1,12 +1,10 @@
-use chrono::Utc;
 use salvo::oapi::ToSchema;
 use salvo::oapi::extract::JsonBody;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
-use sqlx::{Pool, Postgres};
+
 use uuid::Uuid;
 
-use crate::diesel_pool::DieselPool;
 use crate::error::{AppError, AppResult};
 use crate::models::{Application, User, UserResponse};
 use crate::services::{
@@ -53,8 +51,7 @@ fn extract_bearer_token(req: &Request) -> Option<String> {
 }
 
 async fn resolve_impersonation_application(
-    pool: &DieselPool,
-    pg_pool: &Pool<Postgres>,
+    pool: &sqlx::PgPool,
     user: &User,
 ) -> AppResult<Application> {
     let app_service = AppService::new(pool.clone());
@@ -80,7 +77,7 @@ async fn resolve_impersonation_application(
         "#,
     )
     .bind(&user.owner)
-    .fetch_optional(pg_pool)
+    .fetch_optional(pool)
     .await?
     {
         return Ok(application);
@@ -98,35 +95,21 @@ async fn resolve_impersonation_application(
 }
 
 async fn write_audit_record(
-    pool: &Pool<Postgres>,
-    owner: &str,
-    organization: Option<&str>,
-    client_ip: Option<&str>,
-    user_id: &str,
-    request_uri: &str,
+    conn: &mut sqlx::PgConnection,
+    admin: &User,
+    subject: &str,
+    app: &Application,
+    client_ip: &str,
     action: &str,
-    object: Option<&str>,
-) {
-    let _ = sqlx::query(
-        r#"
-        INSERT INTO records (
-            id, owner, name, created_at, organization, client_ip, user_id,
-            method, request_uri, action, object, is_triggered
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'POST', $8, $9, $10, false)
-        "#,
-    )
-    .bind(Uuid::new_v4().to_string())
-    .bind(owner)
-    .bind(action)
-    .bind(Utc::now())
-    .bind(organization)
-    .bind(client_ip)
-    .bind(user_id)
-    .bind(request_uri)
-    .bind(action)
-    .bind(object)
-    .execute(pool)
-    .await;
+    session: &str,
+    reason: Option<&str>,
+) -> AppResult<()> {
+    let id = Uuid::new_v4().to_string();
+    let event = serde_json::json!({"actor":admin.id,"subject":subject,"reason":reason,"request_id":id,"session_id":session,"application":app.name});
+    sqlx::query(r#"INSERT INTO records(id,owner,name,organization,client_ip,"user",method,request_uri,action,object,is_triggered)
+      VALUES ($1,$2,$1,$3,$4,$5,'POST',$6,$7,$8,false)"#)
+      .bind(&id).bind(&admin.owner).bind(&app.organization).bind(client_ip).bind(&admin.id).bind(format!("/api/{action}")).bind(action).bind(event.to_string()).execute(conn).await?;
+    Ok(())
 }
 
 #[endpoint(
@@ -146,11 +129,7 @@ pub async fn impersonate_user(
     body: JsonBody<ImpersonateUserRequest>,
 ) -> AppResult<Json<ImpersonateUserResponse>> {
     let pool = depot
-        .get_typed::<DieselPool>()
-        .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
-        .clone();
-    let pg_pool = depot
-        .get_typed::<Pool<Postgres>>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let admin_user_id = depot
@@ -174,12 +153,13 @@ pub async fn impersonate_user(
     }
 
     let target_user = user_service.get_by_id_internal(&payload.user_id).await?;
-    let application = resolve_impersonation_application(&pool, &pg_pool, &target_user).await?;
+    let application = resolve_impersonation_application(&pool, &target_user).await?;
     let auth_service = AuthService::new(user_service.clone());
     let expires_in = auth_service.expires_in_seconds();
     let client_ip = req.remote_addr().to_string();
+    let mut tx = pool.begin().await?;
     let session_id = SessionService::create_login_session(
-        &pg_pool,
+        &mut tx,
         &target_user.id,
         &target_user.name,
         &application.organization,
@@ -198,8 +178,8 @@ pub async fn impersonate_user(
     claims.impersonation_application = Some(application.name.clone());
     let access_token = auth_service.generate_token_from_claims(&claims)?;
 
-    let _stored_token = TokenService::persist_issued_access_token(
-        &pool,
+    TokenService::persist_issued_access_token(
+        &mut tx,
         &application.owner,
         &format!("impersonation_{}", &session_id[..8]),
         &application.name,
@@ -210,30 +190,18 @@ pub async fn impersonate_user(
         Some("openid profile"),
     )
     .await?;
-    let audit_object = format!(
-        "admin={} target={} application={}{}",
-        admin_user.id,
-        target_user.id,
-        application.name,
-        payload
-            .reason
-            .as_deref()
-            .map(|value| format!(" reason={}", value))
-            .unwrap_or_default()
-    );
-
     write_audit_record(
-        &pg_pool,
-        &admin_user.owner,
-        Some(&application.organization),
-        Some(&client_ip),
-        &admin_user.id,
-        "/api/impersonate-user",
+        &mut tx,
+        &admin_user,
+        &target_user.id,
+        &application,
+        &client_ip,
         "impersonate-user",
-        Some(&audit_object),
+        &session_id,
+        payload.reason.as_deref(),
     )
-    .await;
-
+    .await?;
+    tx.commit().await?;
     Ok(Json(ImpersonateUserResponse {
         status: "ok".to_string(),
         access_token,
@@ -260,11 +228,7 @@ pub async fn exit_impersonate_user(
     req: &mut Request,
 ) -> AppResult<Json<ExitImpersonateResponse>> {
     let pool = depot
-        .get_typed::<DieselPool>()
-        .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
-        .clone();
-    let pg_pool = depot
-        .get_typed::<Pool<Postgres>>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let claims = depot
@@ -285,12 +249,13 @@ pub async fn exit_impersonate_user(
         ));
     }
 
-    let application = resolve_impersonation_application(&pool, &pg_pool, &admin_user).await?;
+    let application = resolve_impersonation_application(&pool, &admin_user).await?;
     let auth_service = AuthService::new(user_service);
     let expires_in = auth_service.expires_in_seconds();
     let client_ip = req.remote_addr().to_string();
+    let mut tx = pool.begin().await?;
     let session_id = SessionService::create_login_session(
-        &pg_pool,
+        &mut tx,
         &admin_user.id,
         &admin_user.name,
         &application.organization,
@@ -303,8 +268,8 @@ pub async fn exit_impersonate_user(
     let admin_user_response: UserResponse = admin_user.clone().into();
     let access_token = auth_service.generate_token(&admin_user_response)?;
 
-    let _stored_token = TokenService::persist_issued_access_token(
-        &pool,
+    TokenService::persist_issued_access_token(
+        &mut tx,
         &application.owner,
         &format!("restored_{}", &session_id[..8]),
         &application.name,
@@ -316,26 +281,39 @@ pub async fn exit_impersonate_user(
     )
     .await?;
 
-    if let Some(token) = extract_bearer_token(req) {
-        let _ = TokenService::delete_by_access_token(&pool, &token).await;
+    let old = claims
+        .impersonation_session_id
+        .as_deref()
+        .ok_or_else(|| AppError::Authentication("Missing impersonation session".into()))?;
+    let token = extract_bearer_token(req)
+        .ok_or_else(|| AppError::Authentication("Missing access token".into()))?;
+    if sqlx::query("DELETE FROM sessions WHERE session_id=$1 AND user_id=$2")
+        .bind(old)
+        .bind(&claims.sub)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        != 1
+    {
+        return Err(AppError::Conflict("Impersonation already ended".into()));
     }
-    if let Some(impersonation_session_id) = claims.impersonation_session_id.as_deref() {
-        let _ = SessionService::delete_by_session_id(&pg_pool, impersonation_session_id).await;
-    }
-    let audit_object = format!("restored_admin={}", admin_user.id);
-
+    sqlx::query("DELETE FROM tokens WHERE access_token=$1 AND user_id=$2")
+        .bind(token)
+        .bind(&claims.sub)
+        .execute(&mut *tx)
+        .await?;
     write_audit_record(
-        &pg_pool,
-        &admin_user.owner,
-        Some(&application.organization),
-        Some(&client_ip),
-        &admin_user.id,
-        "/api/exit-impersonate-user",
+        &mut tx,
+        &admin_user,
+        &claims.sub,
+        &application,
+        &client_ip,
         "exit-impersonate-user",
-        Some(&audit_object),
+        old,
+        None,
     )
-    .await;
-
+    .await?;
+    tx.commit().await?;
     Ok(Json(ExitImpersonateResponse {
         status: "ok".to_string(),
         access_token,

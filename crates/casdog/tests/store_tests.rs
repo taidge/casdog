@@ -1,4 +1,4 @@
-use casdog::{config::AppConfig, diesel_pool::create_diesel_pool};
+use casdog::config::AppConfig;
 use jsonwebtoken::{EncodingKey, Header, encode};
 use salvo::{
     prelude::*,
@@ -30,12 +30,8 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
-        let service = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(diesel),
-        );
+        let service = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
         let id = || uuid::Uuid::new_v4().to_string();
         let owner = format!("store-{}", id());
         let user = id();
@@ -98,6 +94,7 @@ impl Fixture {
             "DELETE FROM subscription_grants WHERE owner=$1",
             "DELETE FROM order_benefits WHERE order_id IN (SELECT id FROM orders WHERE owner=$1)",
             "DELETE FROM order_stock_reservations WHERE order_id IN (SELECT id FROM orders WHERE owner=$1)",
+            "DELETE FROM order_lines WHERE order_id IN (SELECT id FROM orders WHERE owner=$1)",
             "DELETE FROM orders WHERE owner=$1",
             "DELETE FROM subscriptions WHERE owner=$1",
             "DELETE FROM transactions WHERE owner=$1",

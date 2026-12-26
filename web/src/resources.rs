@@ -88,7 +88,7 @@ pub const RESOURCES: &[ResourceConfig] = &[
         group: "Access",
         endpoint: "/api/sessions",
         description: "Active signin sessions and duplicate-session checks.",
-        template: r#"{"owner":"admin","name":"session_demo","application":"portal","user_id":"replace-with-user-id","session_id":"session-demo"}"#,
+        template: r#"{"owner":"admin","name":"session_demo","application":"portal","user_id":"replace-with-user-id"}"#,
     },
     ResourceConfig {
         slug: "models",
@@ -112,7 +112,7 @@ pub const RESOURCES: &[ResourceConfig] = &[
         group: "Access",
         endpoint: "/api/enforcers",
         description: "Casbin enforcers bound to models and adapters.",
-        template: r#"{"owner":"admin","name":"enforcer_demo","display_name":"Enforcer Demo","model":"model_demo","adapter":"adapter_demo"}"#,
+        template: r#"{"owner":"admin","name":"enforcer_demo","display_name":"Enforcer Demo","model_id":"model_demo","adapter_id":"adapter_demo"}"#,
     },
     ResourceConfig {
         slug: "rules",
@@ -152,7 +152,7 @@ pub const RESOURCES: &[ResourceConfig] = &[
         group: "Connections",
         endpoint: "/api/resources",
         description: "Uploaded files and external resource metadata.",
-        template: r#"{"owner":"admin","name":"resource_demo","user_id":"replace-with-user-id","file_name":"demo.txt","file_type":"text/plain","url":"https://example.com/demo.txt"}"#,
+        template: r#"{"owner":"admin","name":"resource_demo","file_size":0,"user":"replace-with-user-id","file_name":"demo.txt","file_type":"text/plain","url":"https://example.com/demo.txt"}"#,
     },
     ResourceConfig {
         slug: "webhooks",
@@ -216,7 +216,7 @@ pub const RESOURCES: &[ResourceConfig] = &[
         group: "Commerce",
         endpoint: "/api/plans",
         description: "Subscription plans attached to products.",
-        template: r#"{"owner":"admin","name":"starter_monthly","display_name":"Starter Monthly","currency":"USD","price_per_month":9.99,"price_per_year":99.9,"is_enabled":true}"#,
+        template: r#"{"owner":"admin","name":"starter_monthly","display_name":"Starter Monthly","currency":"USD","price_per_month":999,"price_per_year":9990,"is_enabled":true}"#,
     },
     ResourceConfig {
         slug: "pricings",
@@ -232,7 +232,7 @@ pub const RESOURCES: &[ResourceConfig] = &[
         group: "Commerce",
         endpoint: "/api/subscriptions",
         description: "User subscriptions linked to plans and providers.",
-        template: r#"{"owner":"admin","name":"subscription_demo","display_name":"Subscription Demo","plan":"starter_monthly","user":"alice"}"#,
+        template: r#"{"owner":"admin","name":"subscription_demo","display_name":"Subscription Demo","plan_id":"starter_monthly","user_id":"alice"}"#,
     },
     ResourceConfig {
         slug: "payments",
@@ -248,7 +248,7 @@ pub const RESOURCES: &[ResourceConfig] = &[
         group: "Commerce",
         endpoint: "/api/transactions",
         description: "Completed payment transactions.",
-        template: r#"{"owner":"admin","name":"transaction_demo","display_name":"Transaction Demo","provider":"stripe","user":"alice"}"#,
+        template: r#"{"owner":"admin","name":"transaction_demo","display_name":"Transaction Demo","provider_id":"stripe","user_id":"alice"}"#,
     },
 ];
 

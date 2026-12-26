@@ -13,7 +13,7 @@ pub struct Product {
     pub image: Option<String>,
     pub detail: Option<String>,
     pub currency: Option<String>,
-    pub price: f64,
+    pub price: i64,
     pub quantity: i32,
     pub sold: i32,
     pub is_recharge: bool,
@@ -36,12 +36,12 @@ pub struct CreateProductRequest {
     pub image: Option<String>,
     pub detail: Option<String>,
     pub currency: Option<String>,
-    pub price: Option<f64>,
+    pub price: Option<i64>,
     pub quantity: Option<i32>,
     #[serde(alias = "isRecharge")]
     pub is_recharge: Option<bool>,
     #[serde(alias = "rechargeOptions")]
-    pub recharge_options: Option<Vec<f64>>,
+    pub recharge_options: Option<Vec<i64>>,
     #[serde(alias = "disableCustomRecharge")]
     pub disable_custom_recharge: Option<bool>,
     #[serde(alias = "planId")]
@@ -57,12 +57,12 @@ pub struct UpdateProductRequest {
     pub image: Option<String>,
     pub detail: Option<String>,
     pub currency: Option<String>,
-    pub price: Option<f64>,
+    pub price: Option<i64>,
     pub quantity: Option<i32>,
     #[serde(alias = "isRecharge")]
     pub is_recharge: Option<bool>,
     #[serde(alias = "rechargeOptions")]
-    pub recharge_options: Option<Vec<f64>>,
+    pub recharge_options: Option<Vec<i64>>,
     #[serde(alias = "disableCustomRecharge")]
     pub disable_custom_recharge: Option<bool>,
     #[serde(alias = "planId")]
@@ -81,7 +81,7 @@ pub struct ProductResponse {
     pub image: Option<String>,
     pub detail: Option<String>,
     pub currency: Option<String>,
-    pub price: f64,
+    pub price: i64,
     pub quantity: i32,
     pub sold: i32,
     pub is_recharge: bool,

@@ -1,14 +1,10 @@
 use chrono::{Duration, Utc};
-use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
 
 use crate::config::AppConfig;
-use crate::diesel_pool::DieselPool;
 use crate::error::{AppError, AppResult};
 use crate::models::Certificate;
-use crate::schema::{certificates, users};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct IdTokenClaims {
@@ -42,7 +38,7 @@ pub struct IdTokenService;
 impl IdTokenService {
     /// Build and sign an OIDC ID Token using the application's certificate
     pub async fn generate_id_token(
-        pool: &DieselPool,
+        conn: &mut sqlx::PgConnection,
         user_id: &str,
         user_name: &str,
         client_id: &str,
@@ -57,11 +53,6 @@ impl IdTokenService {
             .clone()
             .unwrap_or_else(|| format!("http://{}:{}", config.server.host, config.server.port));
 
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
         // Fetch user details
         let user: Option<(
             String,
@@ -70,22 +61,7 @@ impl IdTokenService {
             Option<String>,
             Option<String>,
             bool,
-        )> = users::table
-            .filter(users::id.eq(user_id))
-            .filter(users::is_deleted.eq(false))
-            .select((
-                users::id,
-                users::name,
-                users::email,
-                users::phone,
-                users::avatar,
-                users::email_verified,
-            ))
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
+        )> = sqlx::query_as("SELECT id,name,email,phone,avatar,email_verified FROM users WHERE id=$1 AND NOT is_deleted").bind(user_id).fetch_optional(&mut *conn).await?;
         let (uid, uname, email, phone, avatar, verified) = user.unwrap_or_else(|| {
             (
                 user_id.to_string(),
@@ -126,25 +102,7 @@ impl IdTokenService {
         };
 
         // Try to find a certificate for signing
-        let cert = if let Some(cert_name) = cert_name {
-            certificates::table
-                .filter(certificates::name.eq(cert_name))
-                .select(Certificate::as_select())
-                .first(&mut conn)
-                .await
-                .optional()
-                .map_err(|e| AppError::Internal(e.to_string()))?
-        } else {
-            certificates::table
-                .filter(certificates::scope.eq("JWT"))
-                .order(certificates::created_at.desc())
-                .select(Certificate::as_select())
-                .first(&mut conn)
-                .await
-                .optional()
-                .map_err(|e| AppError::Internal(e.to_string()))?
-        };
-
+        let cert=sqlx::query_as::<_,Certificate>("SELECT * FROM certificates WHERE CASE WHEN $1::text IS NULL THEN scope='JWT' ELSE name=$1 END ORDER BY created_at DESC LIMIT 1").bind(cert_name).fetch_optional(&mut *conn).await?;
         match cert {
             Some(cert) => Self::sign_with_cert(&claims, &cert),
             None => {

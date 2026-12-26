@@ -5,7 +5,6 @@ use base64::{
 };
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     models::Provider,
     services::providers::{
         generic_oauth::{self as generic, GenericOAuthProvider},
@@ -438,7 +437,7 @@ async fn discovery_client_auth_methods_id_token_only_and_userinfo_subject_agreem
             .exchange_code_token("good-code", "https://app.test/callback", &context)
             .await
             .unwrap();
-        let info = client.get_user_info_token(&token, &context).await.unwrap();
+        let info = user_info(&client, &token, &context).await.unwrap();
         assert_eq!(info.id, SUBJECT);
         assert_eq!(
             info.display_name,
@@ -459,7 +458,7 @@ async fn discovery_client_auth_methods_id_token_only_and_userinfo_subject_agreem
             .await
             .unwrap();
         assert!(
-            client.get_user_info_token(&token, &context).await.is_err(),
+            user_info(&client, &token, &context).await.is_err(),
             "mode {mode}"
         );
     }
@@ -531,17 +530,10 @@ impl Fixture {
             .connect(&database)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&database).await.unwrap();
-        let service = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(diesel.clone()),
-        );
-        let other = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(other_pool)
-                .inject(diesel),
-        );
+        let service = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
+        let other = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(other_pool));
         let owner = format!("oidc-{}", uuid::Uuid::new_v4());
         let foreign = format!("foreign-{}", uuid::Uuid::new_v4());
         let app = uuid::Uuid::new_v4().to_string();
@@ -677,6 +669,7 @@ async fn signed_id_token_only_nonce_is_durable_cross_instance_and_never_email_li
         Some(StatusCode::UNAUTHORIZED)
     );
     assert_eq!(f.wire.jwks_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(f.wire.token_hits.load(Ordering::SeqCst), 1);
     f.cleanup().await;
 }
 #[tokio::test]
@@ -822,3 +815,7 @@ async fn signed_oidc_account_linking_and_mfa_require_current_approval_without_co
     );
     f.cleanup().await;
 }
+
+#[path = "support/oauth_adapter.rs"]
+mod oauth_adapter;
+use oauth_adapter::user_info;

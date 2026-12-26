@@ -1,77 +1,35 @@
+use std::{env, fs, path::Path};
+
 fn main() {
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    let out_dir = std::env::var("OUT_DIR").unwrap();
-    let manifest_path = std::path::Path::new(&manifest_dir);
-
-    // Search candidates in order:
-    // 1. Trunk frontend output directory
-    // 2. cargo package:     target/package/casdog-0.1.0/ -> ../../../web/dist
-    // 3. cargo install:     local web-dist/ bundled in published crate
-    let candidates = [
-        manifest_path.join("../../web/dist"),
-        manifest_path.join("../../../web/dist"),
-        manifest_path.join("web-dist"),
-    ];
-
-    let dist_path = candidates
-        .iter()
-        .find(|p| p.join("index.html").is_file())
-        .map(|p| p.canonicalize().unwrap())
-        .unwrap_or_else(|| {
-            let fallback_dir = std::path::Path::new(&out_dir).join("casdog-web-fallback");
-            std::fs::create_dir_all(&fallback_dir).unwrap();
-            std::fs::write(
-                fallback_dir.join("index.html"),
-                r#"<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Casdog</title>
-    <style>
-      body {
-        margin: 0;
-        min-height: 100vh;
-        display: grid;
-        place-items: center;
-        background: linear-gradient(135deg, #132238, #243b53 55%, #d9c7a1);
-        color: #f7f4ed;
-        font-family: "Segoe UI", sans-serif;
-      }
-      main {
-        width: min(720px, calc(100vw - 32px));
-        padding: 32px;
-        border-radius: 24px;
-        background: rgba(13, 20, 33, 0.78);
-        box-shadow: 0 28px 80px rgba(0, 0, 0, 0.35);
-      }
-      h1 { margin-top: 0; }
-      p { line-height: 1.5; color: #d6d3cb; }
-      code {
-        padding: 2px 6px;
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.12);
-      }
-    </style>
-  </head>
-  <body>
-    <main>
-      <h1>Casdog frontend is not bundled yet</h1>
-      <p>
-        Run <code>trunk build --release</code> in <code>web/</code> to replace this fallback page.
-        The backend still starts and serves API routes normally.
-      </p>
-    </main>
-  </body>
-</html>"#,
-            )
-            .unwrap();
-            fallback_dir
-        });
-
-    println!("cargo:rustc-env=CASDOG_WEB_DIST={}", dist_path.display());
-    println!("cargo:rerun-if-changed=../../web/dist");
-    println!("cargo:rerun-if-changed=../../web/src");
-    println!("cargo:rerun-if-changed=../../web/Cargo.toml");
-    println!("cargo:rerun-if-changed=web-dist");
+    let manifest = env::var("CARGO_MANIFEST_DIR").unwrap();
+    let root = Path::new(&manifest);
+    let bundle = root.join("web-dist");
+    let workspace = root.join("../../web/dist");
+    println!("cargo:rerun-if-env-changed=CASDOG_DEV_PLACEHOLDER");
+    let dist = if bundle.exists() { bundle } else { workspace };
+    println!("cargo:rerun-if-changed={}", dist.display());
+    let dist = if dist.join("index.html").is_file()
+        && fs::read_dir(&dist)
+            .unwrap()
+            .flatten()
+            .any(|file| file.path().extension().is_some_and(|e| e == "wasm"))
+    {
+        dist.canonicalize().unwrap()
+    } else if env::var("CASDOG_DEV_PLACEHOLDER").as_deref() == Ok("1")
+        && env::var("PROFILE").as_deref() == Ok("debug")
+    {
+        let fallback = Path::new(&env::var("OUT_DIR").unwrap()).join("placeholder");
+        fs::create_dir_all(&fallback).unwrap();
+        fs::write(
+            fallback.join("index.html"),
+            "<!doctype html><title>Casdog</title>Development API only",
+        )
+        .unwrap();
+        fallback
+    } else {
+        panic!(
+            "Missing Casdog UI. Run trunk build --release in web/ first. For API-only debug builds set CASDOG_DEV_PLACEHOLDER=1."
+        )
+    };
+    println!("cargo:rustc-env=CASDOG_WEB_DIST={}", dist.display());
 }

@@ -76,7 +76,7 @@ fn target(req: &Request) -> AppResult<(String, String)> {
     let (owner, name) = id
         .split_once('/')
         .ok_or_else(|| AppError::Validation("id must be owner/name".into()))?;
-    crate::handlers::parity_resources::service::identity(owner, name)?;
+    crate::services::parity_resource_service::identity(owner, name)?;
     Ok((owner.into(), name.into()))
 }
 #[handler]
@@ -176,9 +176,9 @@ pub async fn sync_mcp_tool(depot: &mut Depot, req: &mut Request) -> AppResult<Js
                 return Err(AppError::Validation("Server identity mismatch".into()));
             }
         }
-        let saved = crate::handlers::parity_resources::service::get(
+        let saved = crate::services::parity_resource_service::get(
             &pool(depot)?,
-            crate::handlers::parity_resources::service::Kind::Server,
+            crate::services::parity_resource_service::Kind::Server,
             &owner,
             &name,
         )

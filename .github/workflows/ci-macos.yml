@@ -18,6 +18,9 @@ on:
       - '**/Cargo.toml'
       - '.github/workflows/**'
 
+env:
+  CASDOG_DEV_PLACEHOLDER: "1"
+
 jobs:
   test:
     strategy:
@@ -35,12 +38,19 @@ jobs:
         with:
           toolchain: ${{ matrix.version }}
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Check build
         run: cargo check --all --bins --tests
 
-      - name: Check release build
-        run: cargo check --all --bins --tests --release
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - name: Build the release frontend
+        working-directory: web
+        run: trunk build --release
+      - name: Check release artifacts
+        run: cargo check --workspace --locked --bins --tests --examples --release
 
       - name: Run tests
         timeout-minutes: 40

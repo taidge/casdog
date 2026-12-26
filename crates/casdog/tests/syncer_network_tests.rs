@@ -2,7 +2,6 @@
 use base64::Engine;
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     hoops::authz::Principal,
     models::Syncer,
     services::{SyncerService, syncer_network_service as network},
@@ -46,13 +45,9 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
         let build = |pool: PgPool| {
-            Service::new(casdog::routes::create_router()).hoop(
-                salvo::affix_state::AffixList::new()
-                    .inject(pool)
-                    .inject(diesel.clone()),
-            )
+            Service::new(casdog::routes::create_router())
+                .hoop(salvo::affix_state::AffixList::new().inject(pool))
         };
         let service = build(pool.clone());
         let other = build(peer.clone());
@@ -186,6 +181,70 @@ impl Fixture {
 }
 fn no_store(response: &Response) {
     assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL with migrations 001-052"]
+async fn mysql_private_approval_binds_tls_and_requires_real_global_review() {
+    let f = Fixture::new().await;
+    let value=f.ok("POST","/api/syncers",Some(json!({"owner":f.owner,"name":"mysql-network","organization":f.owner,"type":"Database","database_type":"mysql","host":"127.0.0.1","port":53317,"user":"source-user","password":"mysql-approval-secret","database":"directory","table":"accounts","ssl_mode":"verify-full","is_read_only":true,"is_enabled":false,"sync_interval":60,"table_columns":[{"name":"id","type":"string","casdoor_name":"Id","is_key":true},{"name":"name","type":"string","casdoor_name":"Name"}]}))).await;
+    let id = value["id"].as_str().unwrap();
+    let path = format!("/api/syncers/{id}/network-approval");
+    for token in [&f.tenant, &f.ordinary, &f.misleading] {
+        let response = f
+            .request("POST", &path, Some(json!({"allow_private":true})), token)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::FORBIDDEN));
+    }
+    let initial = f.saved(id).await;
+    let grant = f.grant(id).await;
+    assert_eq!(grant["target_origins"], json!(["mysql://127.0.0.1:53317"]));
+    assert_eq!(grant["allow_private"], true);
+    assert!(!grant.to_string().contains("mysql-approval-secret"));
+    assert!(network::current_access(&f.peer, &initial).await.unwrap());
+    f.ok(
+        "PUT",
+        &format!("/api/syncers/{id}"),
+        Some(json!({"ssl_mode":"disable"})),
+    )
+    .await;
+    let current = f.saved(id).await;
+    assert!(network::current_access(&f.peer, &initial).await.is_err());
+    assert!(!network::current_access(&f.peer, &current).await.unwrap());
+    let status = f.ok("GET", &path, None).await;
+    assert_eq!(status["stale"], true);
+    assert_eq!(f.grant(id).await["allow_private"], true);
+    f.ok("DELETE", &path, None).await;
+    assert!(!network::current_access(&f.peer, &current).await.unwrap());
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL with migrations 001-052"]
+async fn cloud_progress_enforces_organization_scope_and_never_returns_source_credentials() {
+    let f = Fixture::new().await;
+    let id = f.create("progress", None).await;
+    let path = format!("/api/syncers/{id}/progress");
+    for token in [&f.global, &f.tenant] {
+        let mut response = f.request("GET", &path, None, token).await;
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+        no_store(&response);
+        assert_eq!(response.take_json::<Value>().await.unwrap(), Value::Null);
+    }
+    for token in [&f.ordinary, &f.misleading] {
+        let response = f.request("GET", &path, None, token).await;
+        assert_eq!(response.status_code, Some(StatusCode::FORBIDDEN));
+    }
+    let response = f
+        .request(
+            "GET",
+            &format!("/api/syncers/{}/progress", uuid::Uuid::new_v4()),
+            None,
+            &f.global,
+        )
+        .await;
+    assert_eq!(response.status_code, Some(StatusCode::NOT_FOUND));
+    f.cleanup().await;
 }
 
 #[tokio::test]

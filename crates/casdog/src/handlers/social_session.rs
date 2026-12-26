@@ -12,7 +12,6 @@ use super::social_login::{
     provider_for_application_conn, public_origin, set_cookie,
 };
 use crate::config::AppConfig;
-use crate::diesel_pool::DieselPool;
 use crate::error::{AppError, AppResult};
 use crate::models::{Application, Provider, User, UserResponse};
 use crate::services::mfa_service::{MfaService, UserMfa};
@@ -254,11 +253,11 @@ pub async fn consume_social_session(
             ));
         }
     }
-    let diesel = depot
-        .get_typed::<DieselPool>()
+    let app_pool = depot
+        .get_typed::<sqlx::PgPool>()
         .cloned()
         .map_err(|_| AppError::Internal("Database pool unavailable".into()))?;
-    let auth = AuthService::new(UserService::new(diesel));
+    let auth = AuthService::new(UserService::new(app_pool));
     let response: UserResponse = user.clone().into();
     let mut claims = auth.claims_for_user(&response);
     claims.issued_at_ms = Some(completion.created_at.timestamp_millis());
@@ -296,11 +295,7 @@ pub async fn send_social_mfa_code(
     }
     let pool = pg_pool(depot)?;
     let initial = state::load_completion(&pool, &secret).await?;
-    let diesel = depot
-        .get_typed::<DieselPool>()
-        .cloned()
-        .map_err(|_| AppError::Internal("Database pool unavailable".into()))?;
-    let dispatch = ProviderDispatchService::new(pool.clone()).with_diesel_pool(diesel);
+    let dispatch = ProviderDispatchService::new(pool.clone());
     let resolved = dispatch
         .resolve_provider(
             if method == "email" { "Email" } else { "SMS" },

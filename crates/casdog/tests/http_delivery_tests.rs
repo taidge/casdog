@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
 
@@ -63,17 +63,9 @@ impl Fixture {
             let now = chrono::Utc::now();
             tokens.push(jsonwebtoken::encode(&jsonwebtoken::Header::default(),&json!({"sub":id,"owner":tenant,"name":name,"is_admin":true,"iat":now.timestamp(),"exp":now.timestamp()+3600,"issued_at_ms":now.timestamp_millis(),"iss":config.jwt.issuer}),&jsonwebtoken::EncodingKey::from_secret(config.jwt.secret.as_bytes())).unwrap());
         }
-        let diesel = casdog::diesel_pool::create_diesel_pool(
-            &std::env::var("CASDOG_TEST_DATABASE_URL").unwrap(),
-        )
-        .await
-        .unwrap();
         let service = Arc::new(
-            Service::new(casdog::routes::create_router()).hoop(
-                salvo::affix_state::AffixList::new()
-                    .inject(pool.clone())
-                    .inject(diesel),
-            ),
+            Service::new(casdog::routes::create_router())
+                .hoop(salvo::affix_state::AffixList::new().inject(pool.clone())),
         );
         Self {
             pool,

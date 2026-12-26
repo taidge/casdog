@@ -1,7 +1,6 @@
 //! WebAuthn registration state regressions against a disposable migrated database.
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     hoops::auth::session_fingerprint,
     services::{auth_service::Claims, webauthn_service::WebauthnService},
 };
@@ -338,13 +337,8 @@ async fn unrelated_account_cannot_consume_registration_and_pending_state_is_boun
 #[ignore = "requires CASDOG_TEST_DATABASE_URL and migrations 001-023"]
 async fn registration_finish_rejects_cross_origin_without_consuming_state() {
     let f = Fixture::new().await;
-    let url = std::env::var("CASDOG_TEST_DATABASE_URL").unwrap();
-    let diesel = create_diesel_pool(&url).await.unwrap();
-    let service = Service::new(casdog::routes::create_router()).hoop(
-        salvo::affix_state::AffixList::new()
-            .inject(f.first.clone())
-            .inject(diesel),
-    );
+    let service = Service::new(casdog::routes::create_router())
+        .hoop(salvo::affix_state::AffixList::new().inject(f.first.clone()));
     let request = f.begin().await;
     let response = TestClient::post(format!(
         "http://localhost/api/webauthn/signup/finish?requestId={request}&name=Test"

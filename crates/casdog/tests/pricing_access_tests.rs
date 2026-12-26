@@ -1,6 +1,5 @@
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     models::CreatePricingRequest,
     services::{
         pricing_access_service::PricingAccessService as Access, pricing_service::PricingService,
@@ -76,11 +75,8 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let service = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(create_diesel_pool(&url).await.unwrap()),
-        );
+        let service = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
         let owner = format!("pricing-access-{}", uuid::Uuid::new_v4());
         let other = format!("pricing-other-{}", uuid::Uuid::new_v4());
         let admin = uuid::Uuid::new_v4().to_string();
@@ -228,29 +224,12 @@ async fn pricing_fields_roundtrip_and_current_access_revokes_on_name_account_or_
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL migrated through 044"]
-async fn native_and_legacy_pricing_crud_validate_whitelist_shape_without_requiring_future_users_to_exist()
- {
+async fn native_pricing_crud_validate_whitelist_shape_without_requiring_future_users_to_exist() {
     let f = Fixture::new().await;
     let mut response=TestClient::post("http://localhost/api/pricings").bearer_auth(f.token()).json(&json!({"owner":f.owner,"name":"native","display_name":"Native","isInviteOnly":true,"users":["Alice","not-registered-yet"]})).send(&f.service).await;
     assert_eq!(response.status_code, Some(StatusCode::OK));
     let native: Value = response.take_json().await.unwrap();
     assert_eq!(native["users"], json!(["Alice", "not-registered-yet"]));
-    let mut legacy=TestClient::post("http://localhost/api/add-pricing").bearer_auth(f.token()).json(&json!({"owner":f.owner,"name":"legacy","displayName":"Legacy","isInviteOnly":true,"users":["Bob","another-future-user"]})).send(&f.service).await;
-    assert_eq!(legacy.status_code, Some(StatusCode::OK));
-    let _: Value = legacy.take_json().await.unwrap();
-    let mut get = TestClient::get(format!(
-        "http://localhost/api/get-pricing?id={}/legacy",
-        f.owner
-    ))
-    .bearer_auth(f.token())
-    .send(&f.service)
-    .await;
-    let value: Value = get.take_json().await.unwrap();
-    assert_eq!(value["data"]["isInviteOnly"], true);
-    assert_eq!(
-        value["data"]["users"],
-        json!(["Bob", "another-future-user"])
-    );
     for (index, users) in [
         Value::Null,
         json!("[\"Alice\"]"),
@@ -261,7 +240,8 @@ async fn native_and_legacy_pricing_crud_validate_whitelist_shape_without_requiri
     .into_iter()
     .enumerate()
     {
-        for path in ["/api/pricings", "/api/add-pricing"] {
+        {
+            let path = "/api/pricings";
             let response=TestClient::post(format!("http://localhost{path}")).bearer_auth(f.token()).json(&json!({"owner":f.owner,"name":format!("bad-{index}"),"display_name":"Bad","isInviteOnly":true,"users":users})).send(&f.service).await;
             assert_eq!(response.status_code, Some(StatusCode::BAD_REQUEST));
         }

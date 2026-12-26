@@ -1,6 +1,5 @@
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     services::runtime_settings_service::{RuntimeSettings, RuntimeSettingsService},
 };
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -19,7 +18,7 @@ fn settings_accept_defaults_but_reject_invalid_limits_unknown_fields_and_lossy_t
     );
     for value in [
         json!({"recordRetentionDays":-1}),
-        json!({"dbMaxOpenConns":2,"dbMaxIdleConns":3}),
+        json!({"dbMaxOpenConns":2,"dbIdleSeconds":86401}),
         json!({"recordRetentionDays":"30"}),
         json!({"dbConnMaxLifetime":0.5}),
         json!({"recordRetentionDays":365001}),
@@ -57,12 +56,8 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
-        let service = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(diesel),
-        );
+        let service = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
         let a = format!("retention-{}", uuid::Uuid::new_v4());
         let b = format!("retention-{}", uuid::Uuid::new_v4());
         for name in [&a, &b] {
@@ -218,7 +213,7 @@ async fn settings_api_validates_real_global_admin_and_reports_retention_separate
             StatusCode::FORBIDDEN
         );
     }
-    let response=f.request("POST","/api/update-setting",Some(json!({"dbMaxOpenConns":8,"dbMaxIdleConns":2,"dbConnMaxLifetime":60,"recordRetentionDays":7})),&f.administrator()).await;
+    let response=f.request("POST","/api/update-setting",Some(json!({"dbMaxOpenConns":8,"dbIdleSeconds":2,"dbConnMaxLifetime":60,"recordRetentionDays":7})),&f.administrator()).await;
     assert_eq!(response.0, StatusCode::OK);
     assert_eq!(response.1["recordRetentionApplied"], true);
     assert_eq!(response.1["poolSettingsApplied"], false);
@@ -266,8 +261,7 @@ async fn settings_api_validates_real_global_admin_and_reports_retention_separate
 
 #[tokio::test]
 #[ignore = "requires CASDOG_TEST_DATABASE_URL with migrations 001-039"]
-async fn record_retention_applies_native_and_legacy_org_overrides_global_defaults_and_builtin_orphan_policy()
- {
+async fn record_retention_applies_org_overrides_global_defaults_and_builtin_orphan_policy() {
     let f = Fixture::new().await;
     f.settings(7).await;
     let a_id: String = sqlx::query_scalar("SELECT id FROM organizations WHERE name=$1")
@@ -315,9 +309,9 @@ async fn record_retention_applies_native_and_legacy_org_overrides_global_default
     );
     assert_eq!(
         f.request(
-            "POST",
-            "/api/update-organization",
-            Some(json!({"owner":"admin","name":f.a,"recordRetentionDays":-1})),
+            "PUT",
+            &format!("/api/organizations/{a_id}"),
+            Some(json!({"owner":"admin","name":f.a,"record_retention_days":-1})),
             &own
         )
         .await
@@ -337,9 +331,9 @@ async fn record_retention_applies_native_and_legacy_org_overrides_global_default
     let forever = f.record(&f.b, 1000).await;
     let updated = f
         .request(
-            "POST",
-            "/api/update-organization",
-            Some(json!({"owner":"admin","name":f.a,"recordRetentionDays":1})),
+            "PUT",
+            &format!("/api/organizations/{a_id}"),
+            Some(json!({"owner":"admin","name":f.a,"record_retention_days":1})),
             &own,
         )
         .await;
@@ -440,27 +434,13 @@ async fn pool_generation_probe(req: &mut Request, depot: &mut Depot) -> Json<Val
     tx.commit().await.unwrap();
     Json(json!({"generation":generation.id,"before":before,"after":after}))
 }
-#[derive(diesel::QueryableByName)]
-struct BackendPid {
-    #[diesel(sql_type=diesel::sql_types::Integer)]
-    pid: i32,
-}
-async fn diesel_pid(pool: &casdog::diesel_pool::DieselPool) -> i32 {
-    use diesel_async::RunQueryDsl;
-    let mut c = pool.get().await.unwrap();
-    diesel::sql_query("SELECT pg_backend_pid() AS pid")
-        .get_result::<BackendPid>(&mut *c)
-        .await
-        .unwrap()
-        .pid
-}
 async fn persist_pool_settings(pool: &PgPool, open: i64, idle: i64, lifetime: i64) {
-    sqlx::query("UPDATE operation_settings SET data=jsonb_build_object('dbMaxOpenConns',$1::bigint,'dbMaxIdleConns',$2::bigint,'dbConnMaxLifetime',$3::bigint,'recordRetentionDays',0),updated_at=clock_timestamp() WHERE singleton").bind(open).bind(idle).bind(lifetime).execute(pool).await.unwrap();
+    sqlx::query("UPDATE operation_settings SET data=jsonb_build_object('dbMaxOpenConns',$1::bigint,'dbIdleSeconds',$2::bigint,'dbConnMaxLifetime',$3::bigint,'recordRetentionDays',0),updated_at=clock_timestamp() WHERE singleton").bind(open).bind(idle).bind(lifetime).execute(pool).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires migrated CASDOG_TEST_DATABASE_URL"]
-async fn runtime_generations_apply_actual_sqlx_diesel_limits_and_keep_inflight_requests_alive() {
+async fn runtime_generations_apply_actual_sqlx_limits_and_keep_inflight_requests_alive() {
     use casdog::runtime_pool::{RuntimePoolManager, RuntimePools};
     let f = Fixture::new().await;
     persist_pool_settings(&f.pool, 2, 1, 1).await;
@@ -474,16 +454,16 @@ async fn runtime_generations_apply_actual_sqlx_diesel_limits_and_keep_inflight_r
             format!("Bearer {}", f.administrator()),
             true,
         )
-        .json(&json!({"dbMaxOpenConns":2,"dbMaxIdleConns":1,"dbConnMaxLifetime":1}))
+        .json(&json!({"dbMaxOpenConns":2,"dbIdleSeconds":1,"dbConnMaxLifetime":1}))
         .send(&managed)
         .await;
     assert_eq!(response.status_code, Some(StatusCode::OK));
     let applied: Value = response.take_json().await.unwrap();
     assert_eq!(applied["applied"], true);
-    assert_eq!(applied["runtime"]["effectiveMaxIdle"], 1);
+    assert_eq!(applied["runtime"]["effectiveIdleSeconds"], 1);
 
     assert_eq!(original.limits.max_open, 2);
-    assert_eq!(original.limits.max_idle, 1);
+    assert_eq!(original.limits.idle_seconds, 1);
     let a = original.sqlx.acquire().await.unwrap();
     let b = original.sqlx.acquire().await.unwrap();
     assert!(
@@ -494,49 +474,17 @@ async fn runtime_generations_apply_actual_sqlx_diesel_limits_and_keep_inflight_r
         .await
         .is_err()
     );
-    let da = original.diesel.get().await.unwrap();
-    let db = original.diesel.get().await.unwrap();
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), original.diesel.get())
-            .await
-            .is_err()
-    );
-    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
-    let first = barrier.clone();
-    let release_a = tokio::spawn(async move {
-        first.wait().await;
-        drop(a);
-        drop(da);
-    });
-    let second = barrier.clone();
-    let release_b = tokio::spawn(async move {
-        second.wait().await;
-        drop(b);
-        drop(db);
-    });
-    barrier.wait().await;
-    release_a.await.unwrap();
-    release_b.await.unwrap();
-    for _ in 0..100 {
-        if original.sqlx.num_idle() == 1 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert_eq!(original.sqlx.num_idle(), 1);
-    assert_eq!(original.diesel.idle_count(), 1);
+    drop((a, b));
     let first: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&original.sqlx)
         .await
         .unwrap();
-    let diesel_first = diesel_pid(&original.diesel).await;
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
     let next: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&original.sqlx)
         .await
         .unwrap();
     assert_ne!(first, next);
-    assert_ne!(diesel_first, diesel_pid(&original.diesel).await);
     let gate = PoolProbeGate {
         entered: Default::default(),
         release: Default::default(),
@@ -559,16 +507,46 @@ async fn runtime_generations_apply_actual_sqlx_diesel_limits_and_keep_inflight_r
     let current = manager.current();
     assert_ne!(current.id, original.id);
     assert_eq!(current.limits.max_open, 3);
-    assert_eq!(current.limits.max_idle, 2);
+    assert_eq!(current.limits.idle_seconds, 2);
     let mut r = TestClient::get("http://localhost/probe")
         .send(&*service)
         .await;
     let fresh: Value = r.take_json().await.unwrap();
     assert_eq!(fresh["generation"], current.id);
+    persist_pool_settings(&f.pool, 4, 2, 0).await;
+    assert!(manager.refresh().await.is_err());
+    assert_eq!(manager.current().id, current.id);
+    persist_pool_settings(&f.pool, 3, 2, 0).await;
+    let mut probes = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        let pool = current.sqlx.clone();
+        probes.spawn(async move {
+            let start = std::time::Instant::now();
+            let mut conn = pool.acquire().await.unwrap();
+            let wait = start.elapsed().as_micros();
+            sqlx::query("SELECT pg_sleep(0.005)")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            wait
+        });
+    }
+    let mut waits = Vec::new();
+    while let Some(r) = probes.join_next().await {
+        waits.push(r.unwrap());
+    }
+    waits.sort_unstable();
+    let peak = original.sqlx.size() + current.sqlx.size();
+    println!(
+        "32 probes, 1 SQL per probe, wait p50={}us p95={}us, combined pool size={peak}",
+        waits[15], waits[30]
+    );
+    assert!(peak <= 5);
     gate.release.notify_one();
     let old = request.await.unwrap();
     assert_eq!(old["generation"], original.id);
     assert_eq!(old["before"], old["after"]);
+    drop(original);
     // A second server starts with the saved settings, then both converge on
     // concurrent edits without rebuilding an unchanged generation each poll.
     let second = RuntimePoolManager::new(&url, &f.pool).await.unwrap();
@@ -597,12 +575,13 @@ async fn runtime_generations_apply_actual_sqlx_diesel_limits_and_keep_inflight_r
     );
     let status = manager.status(&RuntimeSettings {
         db_max_open_conns: 6,
-        db_max_idle_conns: 1,
+        db_idle_seconds: 1,
         ..Default::default()
     });
     assert_eq!(status["poolSettingsApplied"], false);
     assert!(status["lastError"].is_string());
-    // Zero adds no client ceiling below the PostgreSQL server's real capacity.
+    drop(current);
+    // Reserve capacity for rotation and other instances.
     // SQLx allocates a bounded queue, so never pass u32::MAX as unlimited.
     persist_pool_settings(&f.pool, 0, 0, 0).await;
     manager.refresh().await.unwrap();
@@ -610,15 +589,18 @@ async fn runtime_generations_apply_actual_sqlx_diesel_limits_and_keep_inflight_r
         .fetch_one(&f.pool)
         .await
         .unwrap();
-    assert_eq!(manager.current().limits.max_open, server_capacity as u32);
+    assert_eq!(
+        manager.current().limits.max_open,
+        (server_capacity as u32 / 5).max(1)
+    );
     // Exercise the real zero-default startup path, not just limits arithmetic.
     let zero_startup = RuntimePoolManager::new(&url, &f.pool).await.unwrap();
     let zero_generation = zero_startup.current();
-    assert_eq!(zero_generation.limits.max_open, server_capacity as u32);
     assert_eq!(
-        zero_generation.limits.max_idle,
-        2u32.min(server_capacity as u32)
+        zero_generation.limits.max_open,
+        (server_capacity as u32 / 5).max(1)
     );
+    assert_eq!(zero_generation.limits.idle_seconds, 300);
     assert_eq!(
         sqlx::query_scalar::<_, i32>("SELECT 1")
             .fetch_one(&zero_generation.sqlx)
@@ -626,14 +608,16 @@ async fn runtime_generations_apply_actual_sqlx_diesel_limits_and_keep_inflight_r
             .unwrap(),
         1
     );
-    assert!(diesel_pid(&zero_generation.diesel).await > 0);
     let zero_status = zero_startup.status(&RuntimeSettings::default());
     assert_eq!(zero_status["poolSettingsApplied"], true);
     assert_eq!(zero_status["serverMaxConnections"], server_capacity);
-    assert_eq!(zero_status["effectiveMaxOpen"], server_capacity);
-    assert_eq!(zero_status["effectiveMaxIdle"], 2i32.min(server_capacity));
+    assert_eq!(
+        zero_status["effectiveMaxOpen"],
+        (server_capacity / 5).max(1)
+    );
+    assert_eq!(zero_status["effectiveIdleSeconds"], 300);
 
-    assert_eq!(manager.current().limits.max_idle, 2);
+    assert_eq!(manager.current().limits.idle_seconds, 300);
     assert_eq!(manager.current().limits.lifetime, None);
     f.cleanup().await;
 }
@@ -652,8 +636,8 @@ async fn zero_default_pool_settings_start_with_the_real_postgres_capacity() {
         .await
         .unwrap();
     let generation = manager.current();
-    assert_eq!(generation.limits.max_open, capacity as u32);
-    assert_eq!(generation.limits.max_idle, 2u32.min(capacity as u32));
+    assert_eq!(generation.limits.max_open, (capacity as u32 / 5).max(1));
+    assert_eq!(generation.limits.idle_seconds, 300);
     assert_eq!(generation.limits.lifetime, None);
     assert_eq!(
         sqlx::query_scalar::<_, i32>("SELECT 1")
@@ -662,10 +646,9 @@ async fn zero_default_pool_settings_start_with_the_real_postgres_capacity() {
             .unwrap(),
         1
     );
-    assert!(diesel_pid(&generation.diesel).await > 0);
     let status = manager.status(&RuntimeSettings::default());
     assert_eq!(status["poolSettingsApplied"], true);
-    assert_eq!(status["effectiveMaxOpen"], capacity);
+    assert_eq!(status["effectiveMaxOpen"], (capacity / 5).max(1));
     assert_eq!(status["serverMaxConnections"], capacity);
     let id = generation.id.clone();
     manager.refresh().await.unwrap();

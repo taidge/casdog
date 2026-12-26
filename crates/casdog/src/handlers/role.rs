@@ -1,4 +1,3 @@
-use crate::diesel_pool::DieselPool;
 use salvo::oapi::endpoint;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
@@ -28,7 +27,7 @@ pub async fn list_roles(
     req: &mut Request,
 ) -> Result<Json<RoleListResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let role_service = RoleService::new(pool);
@@ -58,7 +57,7 @@ pub async fn create_role(
     req: JsonBody<CreateRoleRequest>,
 ) -> Result<Json<RoleResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let role_service = RoleService::new(pool);
@@ -83,7 +82,7 @@ pub async fn get_role(
     id: PathParam<String>,
 ) -> Result<Json<RoleResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let role_service = RoleService::new(pool);
@@ -110,7 +109,7 @@ pub async fn update_role(
     req: JsonBody<UpdateRoleRequest>,
 ) -> Result<Json<RoleResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let role_service = RoleService::new(pool);
@@ -128,22 +127,19 @@ pub async fn update_role(
         ("id" = String, Path, description = "Role ID")
     ),
     responses(
-        (status_code = 200, description = "Role deleted"),
+        (status_code = 204, description = "Role deleted"),
         (status_code = 404, description = "Role not found")
     )
 )]
-pub async fn delete_role(
-    depot: &mut Depot,
-    id: PathParam<String>,
-) -> Result<&'static str, AppError> {
+pub async fn delete_role(depot: &mut Depot, id: PathParam<String>) -> Result<StatusCode, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let role_service = RoleService::new(pool);
 
     role_service.delete(&id.into_inner()).await?;
-    Ok("Role deleted")
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Assign a role to a user
@@ -160,7 +156,7 @@ pub async fn assign_role(
     req: JsonBody<AssignRoleRequest>,
 ) -> Result<&'static str, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let role_service = RoleService::new(pool);
@@ -185,7 +181,7 @@ pub async fn get_user_roles(
     user_id: PathParam<String>,
 ) -> Result<Json<Vec<RoleResponse>>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let role_service = RoleService::new(pool);

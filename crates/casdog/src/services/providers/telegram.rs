@@ -29,12 +29,23 @@ impl OAuthProviderTrait for TelegramProvider {
         )
     }
 
-    async fn exchange_code(&self, code: &str, _redirect_uri: &str) -> AppResult<String> {
+    async fn exchange_code_token(
+        &self,
+        code: &str,
+        _redirect_uri: &str,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+    ) -> AppResult<super::oauth_provider::OAuthToken> {
         verify_telegram_auth_data(code, &self.bot_token)?;
-        Ok(code.to_string())
+        Ok((code.to_string()).into())
     }
 
-    async fn get_user_info(&self, access_token: &str) -> AppResult<ProviderUserInfo> {
+    async fn get_user_info_verified(
+        &self,
+        envelope: &super::oauth_provider::OAuthToken,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+        _identity: Option<super::oauth_provider::VerifiedIdentity>,
+    ) -> AppResult<ProviderUserInfo> {
+        let access_token = envelope.access_token.as_str();
         let params = parse_telegram_auth_data(access_token)?;
         verify_telegram_params(&params, &self.bot_token)?;
         let id = params

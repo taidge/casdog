@@ -31,6 +31,12 @@ fn service(pool: &PgPool, identity: Option<Identity>) -> Service {
         Router::with_path("api")
             .push(casdog::handlers::parity_operations::routes())
             .push(casdog::handlers::casdoor_compat::routes())
+            .push(Router::with_path("roles").post(casdog::handlers::role::create_role))
+            .push(Router::with_path("plans/{id}").put(casdog::handlers::plan::update_plan))
+            .push(Router::with_path("pricings/{id}").put(casdog::handlers::pricing::update_pricing))
+            .push(Router::with_path("plans").post(casdog::handlers::plan::create_plan))
+            .push(Router::with_path("pricings").post(casdog::handlers::pricing::create_pricing))
+            .push(Router::with_path("providers").post(casdog::handlers::provider::create_provider))
             .push(
                 Router::with_path("notify-payment").post(casdog::handlers::payment::notify_payment),
             )
@@ -86,12 +92,12 @@ impl Fixture {
             admin: true,
         };
         for p in [&buyer, &admin] {
-            sqlx::query("INSERT INTO users(id,owner,name,display_name,password_hash,is_admin,balance) VALUES($1,$2,$3,$3,'unused',$4,100)")
+            sqlx::query("INSERT INTO users(id,owner,name,display_name,password_hash,is_admin,balance) VALUES($1,$2,$3,$3,'unused',$4,10000)")
                 .bind(&p.id).bind(&p.owner).bind(&p.name).bind(p.admin).execute(&pool).await.unwrap();
         }
         let product = uuid::Uuid::new_v4().to_string();
         let provider = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO products(id,owner,name,display_name,price,quantity,currency) VALUES($1,$2,'book','Book',20,$3,'USD')")
+        sqlx::query("INSERT INTO products(id,owner,name,display_name,price,quantity,currency) VALUES($1,$2,'book','Book',2000,$3,'USD')")
             .bind(&product).bind(&owner).bind(quantity).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO providers(id,owner,name,display_name,category,type) VALUES($1,$2,'checkout','Checkout','Payment','Dummy')")
             .bind(&provider).bind(&owner).execute(&pool).await.unwrap();
@@ -106,7 +112,7 @@ impl Fixture {
     }
     async fn order(&self, quantity: i32) -> String {
         let id = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO orders(id,owner,name,display_name,product_name,quantity,price,currency,\"user\") VALUES($1,$2,$1,'Book','book',$3,20,'USD','buyer')")
+        sqlx::query("INSERT INTO orders(id,owner,name,display_name,product_name,quantity,price,currency,\"user\") VALUES($1,$2,$1,'Book','book',$3,2000,'USD','buyer')")
             .bind(&id).bind(&self.owner).bind(quantity).execute(&self.pool).await.unwrap();
         id
     }
@@ -165,6 +171,13 @@ impl Fixture {
             .unwrap();
         sqlx::query(
             "DELETE FROM order_benefits WHERE order_id IN(SELECT id FROM orders WHERE owner=$1)",
+        )
+        .bind(&self.owner)
+        .execute(&mut *cleanup)
+        .await
+        .unwrap();
+        sqlx::query(
+            "DELETE FROM order_lines WHERE order_id IN(SELECT id FROM orders WHERE owner=$1)",
         )
         .bind(&self.owner)
         .execute(&mut *cleanup)
@@ -304,7 +317,7 @@ async fn buy_product_manual_settlement_requires_tenant_admin_and_legacy_cannot_b
         }),
     );
     let coupon=TestClient::post("http://localhost/api/add-coupon")
-        .json(&json!({"owner":f.owner,"name":"discount","code":"SAVE","discountType":"fixed","discount":5,"quantity":1,"maxUsagePerUser":1,"currency":"USD"}))
+        .json(&json!({"owner":f.owner,"name":"discount","code":"SAVE","discountType":"fixed","discount":500,"quantity":1,"maxUsagePerUser":1,"currency":"USD"}))
         .send(&admin).await;
     assert_eq!(coupon.status_code, Some(StatusCode::OK));
     let mut response = TestClient::post(format!(
@@ -317,7 +330,7 @@ async fn buy_product_manual_settlement_requires_tenant_admin_and_legacy_cannot_b
     let checkout: Value = response.take_json().await.unwrap();
     let payment = checkout["data"]["id"].as_str().unwrap();
     let order = checkout["order"]["id"].as_str().unwrap();
-    assert_eq!(checkout["order"]["price"], 15.0);
+    assert_eq!(checkout["order"]["price"], 1500);
     assert_eq!(f.stock().await, (1, 0));
     let notification = json!({"id":payment,"state":"Paid"});
     for (svc, status) in [
@@ -339,7 +352,7 @@ async fn buy_product_manual_settlement_requires_tenant_admin_and_legacy_cannot_b
     assert_eq!(res.status_code, Some(StatusCode::UNAUTHORIZED));
     for (kind, id, patch) in [
         ("order", order, json!({"state":"Paid"})),
-        ("order", order, json!({"price":0.0})),
+        ("order", order, json!({"price":0})),
         ("order", order, json!({"quantity":99})),
         ("payment", payment, json!({"state":"paid"})),
         ("payment", payment, json!({"amount":0.0})),
@@ -350,7 +363,7 @@ async fn buy_product_manual_settlement_requires_tenant_admin_and_legacy_cannot_b
             .await;
         assert_eq!(
             res.status_code,
-            Some(StatusCode::CONFLICT),
+            Some(StatusCode::NOT_FOUND),
             "legacy {kind} mutation must use checkout lifecycle"
         );
     }
@@ -358,13 +371,13 @@ async fn buy_product_manual_settlement_requires_tenant_admin_and_legacy_cannot_b
         .json(&json!({}))
         .send(&admin)
         .await;
-    assert_eq!(res.status_code, Some(StatusCode::CONFLICT));
-    // Nonfinancial administration stays available while checkout is pending.
+    assert_eq!(res.status_code, Some(StatusCode::NOT_FOUND));
+    // Removed generic order mutation also rejects display-only patches.
     let res = TestClient::post(format!("http://localhost/api/update-order?id={order}"))
-        .json(&json!({"displayName":"Edited title"}))
+        .json(&json!({"display_name":"Edited title"}))
         .send(&admin)
         .await;
-    assert_eq!(res.status_code, Some(StatusCode::OK));
+    assert_eq!(res.status_code, Some(StatusCode::NOT_FOUND));
     let res = TestClient::post("http://localhost/api/notify-payment")
         .json(&notification)
         .send(&admin)
@@ -393,12 +406,12 @@ async fn buy_product_manual_settlement_requires_tenant_admin_and_legacy_cannot_b
         1
     );
     assert_eq!(
-        sqlx::query_scalar::<_, f64>("SELECT balance FROM users WHERE id=$1")
+        sqlx::query_scalar::<_, i64>("SELECT balance FROM users WHERE id=$1")
             .bind(&f.buyer.id)
             .fetch_one(&f.pool)
             .await
             .unwrap(),
-        100.0
+        10000
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM transactions WHERE owner=$1")
@@ -539,7 +552,7 @@ async fn failed_notification_releases_durable_stock_and_coupon_exactly_once() {
     let f = Fixture::new(1).await;
     let buyer = service(&f.pool, Some(f.buyer.clone()));
     let admin = service(&f.pool, Some(f.admin.clone()));
-    let res=TestClient::post("http://localhost/api/add-coupon").json(&json!({"owner":f.owner,"name":"discount","code":"SAVE","discountType":"fixed","discount":5,"quantity":1})).send(&admin).await;
+    let res=TestClient::post("http://localhost/api/add-coupon").json(&json!({"owner":f.owner,"name":"discount","code":"SAVE","discountType":"fixed","discount":500,"quantity":1})).send(&admin).await;
     assert_eq!(res.status_code, Some(StatusCode::OK));
     let mut res = TestClient::post(format!(
         "http://localhost/api/buy-product?id={}&providerName={}&couponCode=SAVE",
@@ -692,13 +705,13 @@ async fn real_router_accepts_signed_public_webhooks_and_authenticates_manual_not
                 p.owner
             );
             assert_eq!(f.stock().await, (0, 1));
-            let snapshot: (String, i32, f64, String) =
+            let snapshot: (String, i32, i64, String) =
                 sqlx::query_as("SELECT state,quantity,price,payment_id FROM orders WHERE id=$1")
                     .bind(&second_order)
                     .fetch_one(&f.pool)
                     .await
                     .unwrap();
-            assert_eq!(snapshot, ("Created".into(), 1, 20.0, second.id.clone()));
+            assert_eq!(snapshot, ("Created".into(), 1, 2000, second.id.clone()));
         }
     }
     for path in &pay_paths {
@@ -794,7 +807,9 @@ async fn isolated_checkout_schema(
         "CREATE SCHEMA {schema}; SET search_path TO {schema},public;
         CREATE TABLE products (LIKE public.products INCLUDING ALL);
         CREATE TABLE orders (LIKE public.orders INCLUDING ALL);
-        CREATE TABLE payments (LIKE public.payments INCLUDING ALL);"
+        CREATE TABLE payments (LIKE public.payments INCLUDING ALL);
+        ALTER TABLE orders ALTER COLUMN price TYPE double precision;
+        ALTER TABLE payments ALTER COLUMN amount TYPE double precision;"
     ))
     .execute(&mut *connection)
     .await
@@ -817,8 +832,21 @@ async fn drop_checkout_schema(connection: &mut sqlx::PgConnection, schema: &str)
 }
 const CHECKOUT_MIGRATION: &str = include_str!("../../../migrations/028_checkout_reservations.sql");
 
-async fn add_legacy(app: &Service, kind: &str, body: Value) -> Value {
-    let mut res = TestClient::post(format!("http://localhost/api/add-{kind}"))
+async fn add_catalog_item(app: &Service, kind: &str, body: Value) -> Value {
+    let mut body = body;
+    for (old, new) in [
+        ("displayName", "display_name"),
+        ("pricePerMonth", "price_per_month"),
+        ("pricePerYear", "price_per_year"),
+    ] {
+        if let Some(value) = body.as_object_mut().unwrap().remove(old) {
+            body[new] = value;
+        }
+    }
+    if body["plans"].is_array() {
+        body["plans"] = json!(body["plans"].to_string());
+    }
+    let mut res = TestClient::post(format!("http://localhost/api/{kind}s"))
         .json(&body)
         .send(app)
         .await;
@@ -829,7 +857,7 @@ async fn add_legacy(app: &Service, kind: &str, body: Value) -> Value {
         "{}",
         res.take_string().await.unwrap_or_default()
     );
-    res.take_json::<Value>().await.unwrap()["object"].clone()
+    res.take_json::<Value>().await.unwrap()
 }
 struct PlanSetup {
     plan: String,
@@ -837,21 +865,21 @@ struct PlanSetup {
     role: String,
 }
 async fn configure_plan(f: &Fixture, app: &Service) -> PlanSetup {
-    let role = add_legacy(
+    let role = add_catalog_item(
         app,
         "role",
         json!({"owner":f.owner,"name":"premium","displayName":"Premium"}),
     )
     .await;
-    let plan=add_legacy(app,"plan",json!({"owner":f.owner,"name":"premium","displayName":"Premium plan","pricePerMonth":10,"pricePerYear":100,"currency":"USD","role":role["id"]})).await;
-    let pricing = add_legacy(
+    let plan=add_catalog_item(app,"plan",json!({"owner":f.owner,"name":"premium","displayName":"Premium plan","pricePerMonth":1000,"pricePerYear":10000,"currency":"USD","role":role["id"]})).await;
+    let pricing = add_catalog_item(
         app,
         "pricing",
         json!({"owner":f.owner,"name":"public","displayName":"Public pricing","plans":["premium"]}),
     )
     .await;
     let res = TestClient::put(format!("http://localhost/api/products/{}", f.product))
-        .json(&json!({"planId":plan["id"],"price":0.01}))
+        .json(&json!({"planId":plan["id"],"price":1}))
         .send(app)
         .await;
     assert_eq!(res.status_code, Some(StatusCode::OK));
@@ -877,7 +905,7 @@ async fn buy(f: &Fixture, app: &Service, product: &str, provider: &str, extra: &
     );
     res.take_json().await.unwrap()
 }
-async fn balance(f: &Fixture) -> f64 {
+async fn balance(f: &Fixture) -> i64 {
     sqlx::query_scalar("SELECT balance FROM users WHERE id=$1")
         .bind(&f.buyer.id)
         .fetch_one(&f.pool)
@@ -898,7 +926,7 @@ async fn priced_plan_balance_purchase_and_concurrent_renewals_extend_one_subscri
         .execute(&f.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE users SET balance=500 WHERE id=$1")
+    sqlx::query("UPDATE users SET balance=50000 WHERE id=$1")
         .bind(&f.buyer.id)
         .execute(&f.pool)
         .await
@@ -912,8 +940,8 @@ async fn priced_plan_balance_purchase_and_concurrent_renewals_extend_one_subscri
     )
     .await;
     assert_eq!(first["autoPaid"], true);
-    assert_eq!(first["order"]["price"], 10.0); // The product's 0.01 cannot override a priced plan.
-    let subscription = first["data2"]["benefit"]["subscriptionId"]
+    assert_eq!(first["order"]["price"], 1000); // The product's 1 cannot override a priced plan.
+    let subscription = first["data2"]["benefit"]["items"][0]["benefit"]["subscriptionId"]
         .as_str()
         .unwrap();
     let (start, end): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
@@ -947,16 +975,25 @@ async fn priced_plan_balance_purchase_and_concurrent_renewals_extend_one_subscri
         "pricingName=public&planName=premium&period=yearly",
     )
     .await;
-    assert_eq!(yearly["order"]["price"], 100.0);
-    assert_eq!(yearly["data2"]["benefit"]["subscriptionId"], subscription);
+    assert_eq!(yearly["order"]["price"], 10000);
+    assert_eq!(
+        yearly["data2"]["benefit"]["items"][0]["benefit"]["subscriptionId"],
+        subscription
+    );
     let after_year = end.checked_add_months(chrono::Months::new(12)).unwrap();
     let extra = "pricingName=public&planName=premium&period=monthly";
     let (a, b) = tokio::join!(
         buy(&f, &buyer, &f.product, &f.provider, extra),
         buy(&f, &buyer, &f.product, &f.provider, extra)
     );
-    assert_eq!(a["data2"]["benefit"]["subscriptionId"], subscription);
-    assert_eq!(b["data2"]["benefit"]["subscriptionId"], subscription);
+    assert_eq!(
+        a["data2"]["benefit"]["items"][0]["benefit"]["subscriptionId"],
+        subscription
+    );
+    assert_eq!(
+        b["data2"]["benefit"]["items"][0]["benefit"]["subscriptionId"],
+        subscription
+    );
     let actual: chrono::DateTime<chrono::Utc> =
         sqlx::query_scalar("SELECT end_date FROM subscriptions WHERE id=$1")
             .bind(subscription)
@@ -971,7 +1008,7 @@ async fn priced_plan_balance_purchase_and_concurrent_renewals_extend_one_subscri
             .checked_add_months(chrono::Months::new(1))
             .unwrap()
     );
-    assert_eq!(balance(&f).await, 370.0);
+    assert_eq!(balance(&f).await, 37000);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM subscriptions WHERE owner=$1")
             .bind(&f.owner)
@@ -1005,7 +1042,7 @@ async fn priced_plan_balance_purchase_and_concurrent_renewals_extend_one_subscri
     )
     .await
     .unwrap();
-    assert_eq!(balance(&f).await, 370.0);
+    assert_eq!(balance(&f).await, 37000);
     assert_eq!(f.stock().await, (6, 4));
     for (table, id, column, disabled) in [
         ("roles", plan.role.as_str(), "is_enabled", false),
@@ -1048,7 +1085,7 @@ async fn priced_plan_balance_purchase_and_concurrent_renewals_extend_one_subscri
     ))
     .send(&buyer)
     .await;
-    assert_eq!(res.status_code, Some(StatusCode::BAD_REQUEST));
+    assert_eq!(res.status_code, Some(StatusCode::CONFLICT));
     sqlx::query("UPDATE subscriptions SET state='active',end_date=clock_timestamp()-INTERVAL '1 second' WHERE id=$1").bind(subscription).execute(&f.pool).await.unwrap();
     assert!(
         SubscriptionService::active_role_names(&f.pool, &f.owner, "buyer")
@@ -1105,16 +1142,13 @@ async fn plan_checkout_rejects_wrong_tenant_binding_pricing_and_subcent_prices_b
         assert_eq!(res.status_code, Some(status), "{extra}");
     }
     for patch in [
-        json!({"isEnabled":false}),
-        json!({"isEnabled":true,"plans":[]}),
+        json!({"is_enabled":false}),
+        json!({"is_enabled":true,"plans":"[]"}),
     ] {
-        let res = TestClient::post(format!(
-            "http://localhost/api/update-pricing?id={}",
-            plan.pricing
-        ))
-        .json(&patch)
-        .send(&admin)
-        .await;
+        let res = TestClient::put(format!("http://localhost/api/pricings/{}", plan.pricing))
+            .json(&patch)
+            .send(&admin)
+            .await;
         assert_eq!(res.status_code, Some(StatusCode::OK));
         let res=TestClient::post(format!("http://localhost/api/buy-product?id={}&providerName={}&pricingName=public&planName=premium",f.product,f.provider)).send(&buyer).await;
         assert_eq!(res.status_code, Some(StatusCode::BAD_REQUEST));
@@ -1124,10 +1158,12 @@ async fn plan_checkout_rejects_wrong_tenant_binding_pricing_and_subcent_prices_b
         .execute(&f.pool)
         .await
         .unwrap();
-    for (price, role, status) in [
-        (0.005, plan.role.as_str(), StatusCode::BAD_REQUEST),
-        (10.0, foreign_role.as_str(), StatusCode::FORBIDDEN),
-    ] {
+    let invalid = TestClient::put(format!("http://localhost/api/plans/{}", plan.plan))
+        .json(&json!({"price_per_month":0.005}))
+        .send(&admin)
+        .await;
+    assert_eq!(invalid.status_code, Some(StatusCode::BAD_REQUEST));
+    for (price, role, status) in [(1000_i64, foreign_role.as_str(), StatusCode::FORBIDDEN)] {
         sqlx::query("UPDATE plans SET price_per_month=$2,role=$3 WHERE id=$1")
             .bind(&plan.plan)
             .bind(price)
@@ -1138,7 +1174,7 @@ async fn plan_checkout_rejects_wrong_tenant_binding_pricing_and_subcent_prices_b
         let res=TestClient::post(format!("http://localhost/api/buy-product?id={}&providerName={}&pricingName=public&planName=premium",f.product,f.provider)).send(&buyer).await;
         assert_eq!(res.status_code, Some(status));
     }
-    sqlx::query("UPDATE plans SET price_per_month=10,role=$2 WHERE id=$1")
+    sqlx::query("UPDATE plans SET price_per_month=1000,role=$2 WHERE id=$1")
         .bind(&plan.plan)
         .bind(&plan.role)
         .execute(&f.pool)
@@ -1149,7 +1185,7 @@ async fn plan_checkout_rejects_wrong_tenant_binding_pricing_and_subcent_prices_b
     let mut res=TestClient::post(format!("http://localhost/api/buy-product?id={}&providerName={}&pricingName=public&planName=premium",f.product,f.provider)).send(&buyer).await;
     let status = res.status_code;
     let body = res.take_string().await.unwrap();
-    assert_eq!(status, Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status, Some(StatusCode::CONFLICT));
     assert!(body.contains("lifetime"), "{body}");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM orders WHERE owner=$1")
@@ -1167,7 +1203,7 @@ async fn plan_checkout_rejects_wrong_tenant_binding_pricing_and_subcent_prices_b
             .unwrap(),
         0
     );
-    assert_eq!(balance(&f).await, 100.0);
+    assert_eq!(balance(&f).await, 10000);
     assert_eq!(f.stock().await, (5, 0));
     f.cleanup().await;
     sqlx::query("DELETE FROM plans WHERE id=$1")
@@ -1211,7 +1247,7 @@ async fn plan_checkout_snapshots_role_and_price_and_only_paid_grants_access() {
                 .unwrap(),
             0
         );
-        assert_eq!(balance(&f).await, 100.0);
+        assert_eq!(balance(&f).await, 10000);
     }
     let checkout = buy(&f, &buyer, &f.product, &f.provider, extra).await;
     let payment = checkout["data"]["id"].as_str().unwrap();
@@ -1221,7 +1257,7 @@ async fn plan_checkout_snapshots_role_and_price_and_only_paid_grants_access() {
             .unwrap()
             .is_empty()
     );
-    let replacement = add_legacy(
+    let replacement = add_catalog_item(
         &admin,
         "role",
         json!({"owner":f.owner,"name":"replacement","displayName":"Replacement"}),
@@ -1233,7 +1269,7 @@ async fn plan_checkout_snapshots_role_and_price_and_only_paid_grants_access() {
         .execute(&f.pool)
         .await
         .unwrap();
-    let tamper = sqlx::query("UPDATE order_benefits SET amount_cents=1 WHERE order_id=$1")
+    let tamper = sqlx::query("UPDATE order_lines SET amount_cents=1 WHERE order_id=$1")
         .bind(checkout["order"]["id"].as_str().unwrap())
         .execute(&f.pool)
         .await
@@ -1283,7 +1319,7 @@ async fn plan_checkout_snapshots_role_and_price_and_only_paid_grants_access() {
             .unwrap(),
         1
     );
-    assert_eq!(balance(&f).await, 100.0);
+    assert_eq!(balance(&f).await, 10000);
     assert_eq!(f.stock().await, (4, 1));
     f.cleanup().await;
 }
@@ -1296,7 +1332,7 @@ async fn recharge_configuration_rejects_invalid_amounts_and_signed_payment_credi
     let admin = service(&f.pool, Some(f.admin.clone()));
     let buyer = service(&f.pool, Some(f.buyer.clone()));
     let mut created=TestClient::post("http://localhost/api/products")
-        .json(&json!({"owner":f.owner,"name":"recharge","display_name":"Recharge","price":0,"quantity":0,"isRecharge":true,"rechargeOptions":[10,25.50],"disableCustomRecharge":true}))
+        .json(&json!({"owner":f.owner,"name":"recharge","display_name":"Recharge","price":0,"quantity":0,"isRecharge":true,"rechargeOptions":[1000,2550],"disableCustomRecharge":true}))
         .send(&admin).await;
     assert_eq!(created.status_code, Some(StatusCode::OK));
     let product: Value = created.take_json().await.unwrap();
@@ -1306,9 +1342,9 @@ async fn recharge_configuration_rejects_invalid_amounts_and_signed_payment_credi
         .await;
     assert_eq!(
         get.take_json::<Value>().await.unwrap()["recharge_options"],
-        json!([10.0, 25.5])
+        json!([1000, 2550])
     );
-    let balance_provider=add_legacy(&admin,"provider",json!({"owner":f.owner,"name":"balance","displayName":"Balance","category":"Payment","type":"Balance"})).await;
+    let balance_provider=add_catalog_item(&admin,"provider",json!({"owner":f.owner,"name":"balance","displayName":"Balance","category":"Payment","type":"Balance"})).await;
     for extra in [
         "customPrice=0",
         "customPrice=-1",
@@ -1334,14 +1370,14 @@ async fn recharge_configuration_rejects_invalid_amounts_and_signed_payment_credi
         );
     }
     let res = TestClient::post(format!(
-        "http://localhost/api/buy-product?id={product}&providerName={}&customPrice=10",
+        "http://localhost/api/buy-product?id={product}&providerName={}&customPrice=1000",
         balance_provider["id"].as_str().unwrap()
     ))
     .send(&buyer)
     .await;
     assert_eq!(res.status_code, Some(StatusCode::BAD_REQUEST));
     for state in ["Failed", "Canceled"] {
-        let checkout = buy(&f, &buyer, product, &f.provider, "customPrice=10").await;
+        let checkout = buy(&f, &buyer, product, &f.provider, "customPrice=1000").await;
         PaymentFlowService::manual_notify_payment(
             &f.pool,
             checkout["data"]["id"].as_str().unwrap(),
@@ -1351,11 +1387,11 @@ async fn recharge_configuration_rejects_invalid_amounts_and_signed_payment_credi
         )
         .await
         .unwrap();
-        assert_eq!(balance(&f).await, 100.0);
+        assert_eq!(balance(&f).await, 10000);
     }
-    let one = buy(&f, &buyer, product, &f.provider, "customPrice=25.50").await;
-    let two = buy(&f, &buyer, product, &f.provider, "customPrice=10").await;
-    assert_eq!(balance(&f).await, 100.0);
+    let one = buy(&f, &buyer, product, &f.provider, "customPrice=2550").await;
+    let two = buy(&f, &buyer, product, &f.provider, "customPrice=1000").await;
+    assert_eq!(balance(&f).await, 10000);
     // The pending purchase pins the original UUID even after that account is
     // renamed and a new account takes its old username.
     sqlx::query("UPDATE users SET name='renamed-buyer' WHERE id=$1")
@@ -1373,7 +1409,7 @@ async fn recharge_configuration_rejects_invalid_amounts_and_signed_payment_credi
         .add_header("Authorization", format!("Bearer {}", token(&f.admin)), true)
         .send(&real)
         .await;
-    assert_eq!(res.status_code, Some(StatusCode::OK));
+    assert_eq!(res.status_code, Some(StatusCode::NO_CONTENT));
     sqlx::query(
         "UPDATE providers SET type='Stripe',client_secret='unused',metadata=$2 WHERE id=$1",
     )
@@ -1397,14 +1433,14 @@ async fn recharge_configuration_rejects_invalid_amounts_and_signed_payment_credi
     PaymentFlowService::notify_payment(&f.pool, p1, &h1, &body1)
         .await
         .unwrap();
-    assert_eq!(balance(&f).await, 135.5);
+    assert_eq!(balance(&f).await, 13550);
     assert_eq!(
-        sqlx::query_scalar::<_, f64>("SELECT balance FROM users WHERE id=$1")
+        sqlx::query_scalar::<_, i64>("SELECT balance FROM users WHERE id=$1")
             .bind(&new_user)
             .fetch_one(&f.pool)
             .await
             .unwrap(),
-        0.0
+        0
     );
     let ledger: Vec<(String,i64)>=sqlx::query_as("SELECT category,COUNT(*) FROM transactions WHERE owner=$1 GROUP BY category ORDER BY category")
         .bind(&f.owner).fetch_all(&f.pool).await.unwrap();
@@ -1624,7 +1660,7 @@ async fn plan_and_recharge_flow_work_with_one_database_connection() {
             &buyer,
             product["id"].as_str().unwrap(),
             &f.provider,
-            "customPrice=10",
+            "customPrice=1000",
         ),
     )
     .await
@@ -1642,7 +1678,7 @@ async fn plan_and_recharge_flow_work_with_one_database_connection() {
     .await
     .expect("single-connection recharge settlement deadlocked")
     .unwrap();
-    assert_eq!(balance(&f).await, 100.0);
+    assert_eq!(balance(&f).await, 10000);
     f.cleanup().await;
     single.close().await;
 }
@@ -1685,7 +1721,7 @@ async fn assert_paid_access(
 
 #[tokio::test]
 #[ignore = "requires migrated CASDOG_TEST_DATABASE_URL"]
-async fn paid_plan_authorizes_application_diesel_and_casbin_and_revokes_without_cached_grouping() {
+async fn paid_plan_authorizes_application_and_casbin_and_revokes_without_cached_grouping() {
     use casdog::models::{EnforceRequest, EnforceRequestItem, PolicyRequest};
     use casdog::services::{CasbinService, RoleService};
     let f = Fixture::new(2).await;
@@ -1705,12 +1741,7 @@ async fn paid_plan_authorizes_application_diesel_and_casbin_and_revokes_without_
         .execute(&f.pool)
         .await
         .unwrap();
-    let diesel = casdog::diesel_pool::create_diesel_pool(
-        &std::env::var("CASDOG_TEST_DATABASE_URL").unwrap(),
-    )
-    .await
-    .unwrap();
-    let roles = RoleService::new(diesel);
+    let roles = RoleService::new(f.pool.clone());
     let casbin = CasbinService::with_pool(f.pool.clone()).await.unwrap();
     let object = format!("paid-{}", uuid::Uuid::new_v4());
     let subject = format!("{}/buyer", f.owner);
@@ -1760,7 +1791,7 @@ async fn paid_plan_authorizes_application_diesel_and_casbin_and_revokes_without_
     )
     .await;
     assert_eq!(bought["autoPaid"], true);
-    let subscription = bought["data2"]["benefit"]["subscriptionId"]
+    let subscription = bought["data2"]["benefit"]["items"][0]["benefit"]["subscriptionId"]
         .as_str()
         .unwrap();
     assert_paid_access(
@@ -2092,18 +2123,18 @@ async fn stripe_checkout_http_and_signed_notifications_use_charge_currency_units
         stripe_payment::StripePaymentProvider,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut cases: Vec<(&str, f64, i32, i64)> = vec![
-        ("USD", 10.01, 3, 1001),
-        ("ISK", 5.0, 1, 500),
-        ("UGX", 5.0, 1, 500),
-        ("HUF", 1.23, 1, 123),
-        ("TWD", 1.23, 1, 123),
+    let mut cases: Vec<(&str, i64, i32, i64)> = vec![
+        ("USD", 1001, 3, 1001),
+        ("ISK", 500, 1, 500),
+        ("UGX", 500, 1, 500),
+        ("HUF", 123, 1, 123),
+        ("TWD", 123, 1, 123),
     ];
     for currency in [
         "BIF", "CLP", "DJF", "GNF", "JPY", "KMF", "KRW", "MGA", "PYG", "RWF", "VND", "VUV", "XAF",
         "XOF", "XPF",
     ] {
-        cases.push((currency, 500.0, 1, 500));
+        cases.push((currency, 50000, 1, 500));
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -2200,7 +2231,7 @@ async fn stripe_checkout_http_and_signed_notifications_use_charge_currency_units
             .await
             .unwrap();
         assert!(
-            (notification.amount.unwrap() - price * quantity as f64).abs() < 0.000001,
+            notification.amount.unwrap() == price * i64::from(quantity),
             "{currency}"
         );
         assert_eq!(notification.currency.as_deref(), Some(currency));
@@ -2221,13 +2252,13 @@ async fn stripe_rejects_fractional_zero_units_and_unsupported_three_decimal_curr
     .with_api_base("http://127.0.0.1:9/v1")
     .unwrap();
     for (currency, price) in [
-        ("JPY", 1.5),
-        ("KRW", 0.01),
-        ("ISK", 1.01),
-        ("UGX", 1.5),
-        ("BHD", 1.0),
-        ("KWD", 1.001),
-        ("USD", 0.005),
+        ("JPY", 150),
+        ("KRW", 1),
+        ("ISK", 101),
+        ("UGX", 150),
+        ("BHD", 100),
+        ("KWD", 100),
+        ("USD", -1),
     ] {
         let request = PayRequest {
             product_name: "money".into(),
@@ -2291,7 +2322,7 @@ async fn zero_decimal_and_special_stripe_recharge_notifications_credit_exact_maj
             &buyer,
             product["id"].as_str().unwrap(),
             &f.provider,
-            "customPrice=500",
+            "customPrice=50000",
         )
         .await;
         let payment = checkout["data"]["id"].as_str().unwrap();
@@ -2319,7 +2350,7 @@ async fn zero_decimal_and_special_stripe_recharge_notifications_credit_exact_maj
             .await
             .is_err()
         );
-        assert_eq!(balance(&f).await, 100.0);
+        assert_eq!(balance(&f).await, 10000);
         let valid = stripe_event(
             payment,
             "checkout.session.completed",
@@ -2336,16 +2367,16 @@ async fn zero_decimal_and_special_stripe_recharge_notifications_credit_exact_maj
             .await
             .unwrap();
         }
-        assert_eq!(balance(&f).await, 600.0, "{currency}");
+        assert_eq!(balance(&f).await, 60000, "{currency}");
         assert_eq!(
-            sqlx::query_scalar::<_, f64>(
+            sqlx::query_scalar::<_, i64>(
                 "SELECT amount FROM transactions WHERE owner=$1 AND category='recharge'"
             )
             .bind(&f.owner)
             .fetch_one(&f.pool)
             .await
             .unwrap(),
-            500.0
+            50000
         );
         f.cleanup().await;
     }
@@ -2380,7 +2411,11 @@ async fn catalog_soft_delete_retains_pending_paid_purchase_history_and_settles_s
             .add_header("Authorization", format!("Bearer {}", token(&f.admin)), true)
             .send(&real)
             .await;
-        assert_eq!(response.status_code, Some(StatusCode::OK), "{removed}");
+        assert_eq!(
+            response.status_code,
+            Some(StatusCode::NO_CONTENT),
+            "{removed}"
+        );
         let deleted: bool =
             sqlx::query_scalar(&format!("SELECT is_deleted FROM {removed} WHERE id=$1"))
                 .bind(id)
@@ -2425,7 +2460,7 @@ async fn catalog_soft_delete_retains_pending_paid_purchase_history_and_settles_s
         );
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM order_benefits WHERE order_id=$1 AND fulfilled_at IS NOT NULL"
+                "SELECT COUNT(*) FROM order_lines WHERE order_id=$1 AND fulfilled_at IS NOT NULL"
             )
             .bind(order)
             .fetch_one(&f.pool)
@@ -2466,9 +2501,9 @@ async fn catalog_soft_delete_retains_pending_paid_purchase_history_and_settles_s
                 .add_header("Authorization", format!("Bearer {}", token(&f.admin)), true)
                 .send(&real)
                 .await;
-            assert_eq!(res.status_code, Some(StatusCode::OK), "paid {kind}");
+            assert_eq!(res.status_code, Some(StatusCode::NO_CONTENT), "paid {kind}");
         }
-        assert_eq!(balance(&f).await, 100.0);
+        assert_eq!(balance(&f).await, 10000);
         assert_eq!(f.stock().await, (1, 1));
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM transactions WHERE owner=$1")
@@ -3436,14 +3471,13 @@ async fn ordinary_order_buyer_is_pinned_and_reused_username_cannot_read_pay_canc
     let response=TestClient::post("http://localhost/api/add-order")
         .add_header("Authorization",format!("Bearer {}",token(&f.admin)),true)
         .json(&json!({"id":forged,"owner":f.owner,"name":"forged-buyer","displayName":"Order","user":"buyer","buyerId":f.admin.id,"provider":f.provider,"productName":"book","quantity":1,"price":20,"currency":"USD"})).send(&app).await;
-    assert_eq!(response.status_code, Some(StatusCode::OK));
-    assert_eq!(
-        sqlx::query_scalar::<_, String>("SELECT buyer_id FROM orders WHERE id=$1")
+    assert!(!response.status_code.unwrap().is_success());
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM orders WHERE id=$1)")
             .bind(&forged)
             .fetch_one(&f.pool)
             .await
-            .unwrap(),
-        f.buyer.id
+            .unwrap()
     );
     let order = f.order(1).await;
     let checkout = f.start(&order).await.unwrap();

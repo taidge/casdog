@@ -12,6 +12,9 @@ on:
       - '**/Cargo.toml'
       - '.github/workflows/**'
 
+env:
+  CASDOG_DEV_PLACEHOLDER: "1"
+
 jobs:
   cover:
     strategy:

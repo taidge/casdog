@@ -6,13 +6,9 @@ use crate::services::RecordService;
 /// Paths that should not be logged (static files, health checks, swagger docs).
 const SKIP_LOG_PREFIXES: &[&str] = &["/swagger-ui/", "/api-doc/", "/api/health", "/.well-known/"];
 
-/// Global audit record hoop.
-///
-/// Logs ALL API requests to the records table after the response has been produced.
-/// Based on Casdoor's `routers/record.go` (`RecordMessage` / `AfterRecordMessage`).
-///
-/// The logging is performed asynchronously via `tokio::spawn` so that it does not
-/// block the response from being sent to the client.
+/// Best-effort access logging. Critical audit events use the command transaction.
+static LOG_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+pub static LOG_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub struct RecordFilter;
 
 /// Log the path rather than the full URI: compatibility credentials and OAuth
@@ -76,8 +72,13 @@ impl Handler for RecordFilter {
         // Log the request asynchronously so we do not block the response
         if let Ok(pool) = depot.get_typed::<Pool<Postgres>>() {
             let pool = pool.clone();
+            let Ok(slot) = LOG_SLOTS.try_acquire() else {
+                LOG_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            };
             tokio::spawn(async move {
-                let _ = RecordService::log_action(
+                let _slot = slot;
+                if let Err(error) = RecordService::log_action(
                     &pool,
                     if user_owner.is_empty() {
                         "anonymous"
@@ -100,7 +101,11 @@ impl Handler for RecordFilter {
                     &action,
                     Some(&format!("status:{}", status)),
                 )
-                .await;
+                .await
+                {
+                    LOG_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(%error,"Access log write failed");
+                }
             });
         }
     }

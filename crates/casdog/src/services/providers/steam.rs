@@ -32,7 +32,6 @@ struct SteamPlayersData {
 struct SteamPlayer {
     steamid: String,
     personaname: String,
-    profileurl: Option<String>,
     avatar: Option<String>,
     avatarfull: Option<String>,
 }
@@ -47,7 +46,12 @@ impl OAuthProviderTrait for SteamProvider {
         )
     }
 
-    async fn exchange_code(&self, code: &str, redirect_uri: &str) -> AppResult<String> {
+    async fn exchange_code_token(
+        &self,
+        code: &str,
+        _redirect_uri: &str,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+    ) -> AppResult<super::oauth_provider::OAuthToken> {
         // For Steam OpenID, the "code" is actually the callback URL with OpenID params
         // Extract the claimed_id which contains the Steam ID
 
@@ -83,10 +87,16 @@ impl OAuthProviderTrait for SteamProvider {
             .and_then(|s| s.rsplit('/').next())
             .ok_or_else(|| AppError::Internal("Failed to extract Steam ID".to_string()))?;
 
-        Ok(steam_id.to_string())
+        Ok((steam_id.to_string()).into())
     }
 
-    async fn get_user_info(&self, access_token: &str) -> AppResult<ProviderUserInfo> {
+    async fn get_user_info_verified(
+        &self,
+        envelope: &super::oauth_provider::OAuthToken,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+        _identity: Option<super::oauth_provider::VerifiedIdentity>,
+    ) -> AppResult<ProviderUserInfo> {
+        let access_token = envelope.access_token.as_str();
         // access_token is the Steam ID
         let client = reqwest::Client::new();
         let resp = client

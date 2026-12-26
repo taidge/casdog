@@ -1,4 +1,4 @@
-use super::service::{self, Kind, text};
+use super::parity_resource_service::{self as service, Kind, text};
 use crate::error::{AppError, AppResult};
 use crate::hoops::authz::Principal;
 use serde_json::{Value, json};

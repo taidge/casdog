@@ -10,7 +10,7 @@ pub use super::social_link::{
     unlink_compat as unlink_provider_compat, unlink_link as unlink_provider,
 };
 pub use super::social_session::consume_social_session;
-use crate::config::AppConfig;
+
 use crate::error::{AppError, AppResult};
 use crate::models::{Application, Provider, User};
 use crate::services::check_service::CheckService;
@@ -30,32 +30,10 @@ pub struct AuthUrlResponse {
     pub url: String,
 }
 
-pub(crate) fn public_origin() -> AppResult<String> {
-    let config = AppConfig::get();
-    let origin = config
-        .server
-        .public_url
-        .unwrap_or_else(|| format!("http://{}:{}", config.server.host, config.server.port));
-    let parsed = reqwest::Url::parse(&origin)
-        .map_err(|_| AppError::Config("Invalid server.public_url".into()))?;
-    let loopback = matches!(
-        parsed.host_str(),
-        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
-    );
-    if (parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback))
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || parsed.path() != "/"
-    {
-        return Err(AppError::Config(
-            "server.public_url must be an HTTPS origin (HTTP loopback allowed for development)"
-                .into(),
-        ));
-    }
-    Ok(parsed.origin().ascii_serialization())
-}
+pub(crate) use crate::services::social_state_service::{
+    ensure_social_account_policy_conn, public_origin,
+};
+
 pub(crate) fn cookie(req: &Request, name: &str) -> Option<String> {
     req.headers()
         .get("cookie")?
@@ -570,20 +548,4 @@ pub async fn provider_callback(
 pub(crate) async fn ensure_social_account_policy(pool: &PgPool, user: &User) -> AppResult<()> {
     let mut conn = pool.acquire().await?;
     ensure_social_account_policy_conn(&mut conn, user).await
-}
-pub(crate) async fn ensure_social_account_policy_conn(
-    conn: &mut PgConnection,
-    user: &User,
-) -> AppResult<()> {
-    if user.is_deleted || user.is_forbidden {
-        return Err(AppError::Authentication("User account is disabled".into()));
-    }
-    let enabled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organizations WHERE name = $1 AND is_deleted = false AND disable_signin = false)")
-        .bind(&user.owner).fetch_one(&mut *conn).await?;
-    if !enabled {
-        return Err(AppError::Authentication(
-            "Organization sign-in is disabled".into(),
-        ));
-    }
-    Ok(())
 }

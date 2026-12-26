@@ -7,7 +7,7 @@ use crate::{
 };
 use quick_xml::{Reader, XmlVersion, events::Event};
 use serde_json::{Map, Value, json};
-use sqlx::{PgPool, Postgres, QueryBuilder};
+use sqlx::PgPool;
 use std::{
     collections::{HashMap, HashSet},
     io::{Cursor, Read},
@@ -448,7 +448,7 @@ pub async fn import_users(
     principal: &Principal,
     owner: Option<&str>,
     records: Vec<Map<String, Value>>,
-) -> AppResult<crate::handlers::upload::BulkUploadResponse> {
+) -> AppResult<BulkUploadResponse> {
     import_mode(pool, principal, owner, records, false).await
 }
 pub async fn import_users_with_mfa(
@@ -456,7 +456,7 @@ pub async fn import_users_with_mfa(
     principal: &Principal,
     owner: Option<&str>,
     records: Vec<Map<String, Value>>,
-) -> AppResult<crate::handlers::upload::BulkUploadResponse> {
+) -> AppResult<BulkUploadResponse> {
     import_mode(pool, principal, owner, records, true).await
 }
 async fn import_mode(
@@ -465,7 +465,7 @@ async fn import_mode(
     owner: Option<&str>,
     records: Vec<Map<String, Value>>,
     restore: bool,
-) -> AppResult<crate::handlers::upload::BulkUploadResponse> {
+) -> AppResult<BulkUploadResponse> {
     if !principal.admin || principal.is_application() {
         return Err(AppError::Authorization(
             "A real administrator is required for user import".into(),
@@ -556,7 +556,7 @@ async fn import_mode(
     }
     if !errors.is_empty() {
         errors.push("No users were created; the complete batch was rejected".into());
-        return Ok(crate::handlers::upload::BulkUploadResponse {
+        return Ok(BulkUploadResponse {
             total,
             created: 0,
             failed: total,
@@ -609,40 +609,50 @@ async fn import_mode(
             "Current administrator unavailable".into(),
         ));
     }
+    // Missing fields use the table default. Explicit JSON nulls remain null.
+    let mut sql = format!("INSERT INTO users ({}) VALUES ", ALLOWED.join(","));
+    for (index, (object, _)) in prepared.iter().enumerate() {
+        if index > 0 {
+            sql.push(',');
+        }
+        sql.push('(');
+        for (column, name) in ALLOWED.iter().enumerate() {
+            if column > 0 {
+                sql.push(',');
+            }
+            if object.contains_key(*name) {
+                sql.push_str(&format!(
+                    "(jsonb_populate_record(NULL::users, ${}::jsonb)).{name}",
+                    index + 1
+                ));
+            } else {
+                sql.push_str("DEFAULT");
+            }
+        }
+        sql.push(')');
+    }
+    let mut insert = sqlx::query(&sql).persistent(false);
+    for (row, _) in &prepared {
+        insert = insert.bind(sqlx::types::Json(row));
+    }
+    if insert.execute(&mut *tx).await.is_err() {
+        tx.rollback().await?;
+        return Ok(BulkUploadResponse {
+            total,
+            created: 0,
+            failed: total,
+            errors: vec!["Database conflict or invalid field. No users were created.".into()],
+        });
+    }
     for (index, (object, enrollment)) in prepared.into_iter().enumerate() {
         let id = object["id"].as_str().unwrap().to_owned();
-        let columns: Vec<_> = ALLOWED
-            .iter()
-            .filter(|name| object.contains_key(**name))
-            .copied()
-            .collect();
-        let mut query = QueryBuilder::<Postgres>::new("INSERT INTO users (");
-        query
-            .push(columns.join(","))
-            .push(") SELECT ")
-            .push(columns.join(","))
-            .push(" FROM jsonb_populate_record(NULL::users,")
-            .push_bind(Value::Object(object))
-            .push("::jsonb)");
-        if query.build().execute(&mut *tx).await.is_err() {
-            tx.rollback().await?;
-            return Ok(crate::handlers::upload::BulkUploadResponse {
-                total,
-                created: 0,
-                failed: total,
-                errors: vec![format!(
-                    "row {}: database conflict or invalid field; no users were created",
-                    index + 2
-                )],
-            });
-        }
         if restore {
             if super::mfa_restore_service::restore(&mut tx, principal, &id, enrollment)
                 .await
                 .is_err()
             {
                 tx.rollback().await?;
-                return Ok(crate::handlers::upload::BulkUploadResponse {
+                return Ok(BulkUploadResponse {
                     total,
                     created: 0,
                     failed: total,
@@ -655,10 +665,18 @@ async fn import_mode(
         }
     }
     tx.commit().await?;
-    Ok(crate::handlers::upload::BulkUploadResponse {
+    Ok(BulkUploadResponse {
         total,
         created: total,
         failed: 0,
         errors: Vec::new(),
     })
+}
+
+#[derive(Debug, serde::Serialize, salvo::oapi::ToSchema)]
+pub struct BulkUploadResponse {
+    pub total: usize,
+    pub created: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
 }

@@ -2,28 +2,24 @@ use argon2::Argon2;
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHasher, SaltString};
 use chrono::Utc;
-use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
 use uuid::Uuid;
 
-use crate::diesel_pool::DieselPool;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    CreateUserRequest, UpdateUserRequest, User, UserListResponse, UserQuery, UserResponse,
+    CreateUserRequest, PageQuery, UpdateUserRequest, User, UserListResponse, UserResponse,
 };
-use crate::schema::users;
 
 #[derive(Clone)]
 pub struct UserService {
-    pool: DieselPool,
+    pool: sqlx::PgPool,
 }
 
 impl UserService {
-    pub fn new(pool: DieselPool) -> Self {
+    pub fn new(pool: sqlx::PgPool) -> Self {
         Self { pool }
     }
 
-    pub fn pool(&self) -> &DieselPool {
+    pub fn pool(&self) -> &sqlx::PgPool {
         &self.pool
     }
 
@@ -47,557 +43,264 @@ impl UserService {
     }
 
     pub async fn create(&self, req: CreateUserRequest) -> AppResult<UserResponse> {
+        self.create_with_invitation(req, None).await
+    }
+    pub(crate) async fn create_with_invitation(
+        &self,
+        req: CreateUserRequest,
+        code: Option<&str>,
+    ) -> AppResult<UserResponse> {
         let id = Uuid::new_v4().to_string();
-        let pw_hash = if let Some(ref pw) = req.password {
-            Self::hash_password(pw)?
-        } else {
-            String::new()
-        };
+        let pw_hash = req
+            .password
+            .as_deref()
+            .map(Self::hash_password)
+            .transpose()?
+            .unwrap_or_default();
         let now = Utc::now();
-
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let user = diesel::insert_into(users::table)
-            .values((
-                users::id.eq(&id),
-                users::owner.eq(&req.owner),
-                users::name.eq(&req.name),
-                users::password_hash.eq(&pw_hash),
-                users::display_name.eq(&req.display_name),
-                users::email.eq(&req.email),
-                users::phone.eq(&req.phone),
-                users::avatar.eq(&req.avatar),
-                users::is_admin.eq(req.is_admin.unwrap_or(false)),
-                users::user_type.eq(&req.user_type),
-                users::first_name.eq(&req.first_name),
-                users::last_name.eq(&req.last_name),
-                users::country_code.eq(&req.country_code),
-                users::region.eq(&req.region),
-                users::location.eq(&req.location),
-                users::affiliation.eq(&req.affiliation),
-                users::tag.eq(&req.tag),
-                users::language.eq(&req.language),
-                users::gender.eq(&req.gender),
-                users::birthday.eq(&req.birthday),
-                users::education.eq(&req.education),
-                users::bio.eq(&req.bio),
-                users::homepage.eq(&req.homepage),
-                users::signup_application.eq(&req.signup_application),
-                users::id_card_type.eq(&req.id_card_type),
-                users::id_card.eq(&req.id_card),
-                users::real_name.eq(&req.real_name),
-                users::properties.eq(&req.properties),
-                users::created_at.eq(now),
-                users::updated_at.eq(now),
-            ))
-            .returning(User::as_returning())
-            .get_result(&mut conn)
-            .await
-            .map_err(|e| match e {
-                diesel::result::Error::DatabaseError(
-                    diesel::result::DatabaseErrorKind::UniqueViolation,
-                    _,
-                ) => AppError::Conflict(format!(
-                    "User '{}' already exists in organization '{}'",
-                    req.name, req.owner
-                )),
-                _ => AppError::Internal(e.to_string()),
-            })?;
-
-        Ok(user.into())
-    }
-
-    pub async fn get_by_id(&self, id: &str) -> AppResult<UserResponse> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let user = users::table
-            .filter(users::id.eq(id))
-            .filter(users::is_deleted.eq(false))
-            .select(User::as_select())
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound(format!("User with id '{}' not found", id)))?;
-
-        Ok(user.into())
-    }
-
-    pub async fn get_by_id_internal(&self, id: &str) -> AppResult<User> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let user = users::table
-            .filter(users::id.eq(id))
-            .filter(users::is_deleted.eq(false))
-            .select(User::as_select())
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound(format!("User with id '{}' not found", id)))?;
-
-        Ok(user)
-    }
-
-    pub async fn get_by_name(&self, owner: &str, name: &str) -> AppResult<User> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let user = users::table
-            .filter(users::owner.eq(owner))
-            .filter(users::name.eq(name))
-            .filter(users::is_deleted.eq(false))
-            .select(User::as_select())
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound(format!("User '{}/{}' not found", owner, name)))?;
-
-        Ok(user)
-    }
-
-    pub async fn get_by_email(&self, email: &str) -> AppResult<Option<User>> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let user = users::table
-            .filter(users::email.eq(email))
-            .filter(users::is_deleted.eq(false))
-            .select(User::as_select())
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        Ok(user)
-    }
-
-    pub async fn get_by_phone(&self, phone: &str) -> AppResult<Option<User>> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let user = users::table
-            .filter(users::phone.eq(phone))
-            .filter(users::is_deleted.eq(false))
-            .select(User::as_select())
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        Ok(user)
-    }
-
-    pub async fn list(&self, query: UserQuery) -> AppResult<UserListResponse> {
-        let page = query.page.unwrap_or(1).max(1);
-        let page_size = query.page_size.unwrap_or(20).min(100);
-        let offset = (page - 1) * page_size;
-
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let (user_list, total): (Vec<User>, i64) = if let Some(ref owner) = query.owner {
-            let user_list = users::table
-                .filter(users::owner.eq(owner))
-                .filter(users::is_deleted.eq(false))
-                .order(users::created_at.desc())
-                .limit(page_size)
-                .offset(offset)
-                .select(User::as_select())
-                .load(&mut conn)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-
-            let total: i64 = users::table
-                .filter(users::owner.eq(owner))
-                .filter(users::is_deleted.eq(false))
-                .count()
-                .get_result(&mut conn)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-
-            (user_list, total)
-        } else {
-            let user_list = users::table
-                .filter(users::is_deleted.eq(false))
-                .order(users::created_at.desc())
-                .limit(page_size)
-                .offset(offset)
-                .select(User::as_select())
-                .load(&mut conn)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-
-            let total: i64 = users::table
-                .filter(users::is_deleted.eq(false))
-                .count()
-                .get_result(&mut conn)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-
-            (user_list, total)
+        let mut tx = self.pool.begin().await?;
+        let invitation = match code.filter(|v| !v.is_empty()) {
+            Some(c) => Some(
+                super::InvitationService::redeem(
+                    &mut tx,
+                    &req.owner,
+                    c,
+                    req.signup_application.as_deref(),
+                )
+                .await?,
+            ),
+            None => None,
         };
-
-        Ok(UserListResponse {
-            data: user_list.into_iter().map(|u| u.into()).collect(),
-            total,
-            page,
-            page_size,
-        })
+        let user=sqlx::query_as::<_, User>("INSERT INTO users (id, owner, name, password_hash, display_name, email, phone, avatar, is_admin, user_type, first_name, last_name, country_code, region, location, affiliation, tag, language, gender, birthday, education, bio, homepage, signup_application, id_card_type, id_card, real_name, properties, created_at, updated_at, invitation) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31) RETURNING *")
+.bind(&id)
+.bind(&req.owner)
+.bind(&req.name)
+.bind(&pw_hash)
+.bind(&req.display_name)
+.bind(&req.email)
+.bind(&req.phone)
+.bind(&req.avatar)
+.bind(req.is_admin.unwrap_or(false))
+.bind(&req.user_type)
+.bind(&req.first_name)
+.bind(&req.last_name)
+.bind(&req.country_code)
+.bind(&req.region)
+.bind(&req.location)
+.bind(&req.affiliation)
+.bind(&req.tag)
+.bind(&req.language)
+.bind(&req.gender)
+.bind(&req.birthday)
+.bind(&req.education)
+.bind(&req.bio)
+.bind(&req.homepage)
+.bind(&req.signup_application)
+.bind(&req.id_card_type)
+.bind(&req.id_card)
+.bind(&req.real_name)
+.bind(&req.properties)
+.bind(now)
+.bind(now)
+.bind(invitation).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(user.into())
+    }
+    pub async fn get_by_id(&self, id: &str) -> AppResult<UserResponse> {
+        Ok(self.get_by_id_internal(id).await?.into())
+    }
+    pub async fn get_by_id_internal(&self, id: &str) -> AppResult<User> {
+        let row =
+            sqlx::query_as::<_, User>("SELECT * FROM users WHERE NOT is_deleted AND id=$1 LIMIT 1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        row.ok_or_else(|| AppError::NotFound("User not found".into()))
+    }
+    pub async fn get_by_name(&self, owner: &str, name: &str) -> AppResult<User> {
+        let row = sqlx::query_as::<_, User>(
+            "SELECT * FROM users WHERE NOT is_deleted AND owner=$1 AND name=$2 LIMIT 1",
+        )
+        .bind(owner)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.ok_or_else(|| AppError::NotFound("User not found".into()))
+    }
+    pub async fn get_by_email(&self, email: &str) -> AppResult<Option<User>> {
+        let row = sqlx::query_as::<_, User>(
+            "SELECT * FROM users WHERE NOT is_deleted AND email=$1 LIMIT 1",
+        )
+        .bind(email)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+    pub async fn get_by_phone(&self, phone: &str) -> AppResult<Option<User>> {
+        let row = sqlx::query_as::<_, User>(
+            "SELECT * FROM users WHERE NOT is_deleted AND phone=$1 LIMIT 1",
+        )
+        .bind(phone)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+    pub async fn list(
+        &self,
+        owner: Option<&str>,
+        user: Option<&str>,
+        query: PageQuery,
+    ) -> AppResult<UserListResponse> {
+        let rows=sqlx::query_as::<_,User>("SELECT * FROM users WHERE NOT is_deleted AND ($1::text IS NULL OR owner=$1) AND ($2::text IS NULL OR id=$2)
+ AND ($3::timestamptz IS NULL OR (created_at,id)<($3,$4))
+ AND strpos(lower(concat_ws(' ',name,display_name,email,owner,id)),lower($5))>0
+ ORDER BY created_at DESC,id DESC LIMIT $6")
+ .bind(owner).bind(user).bind(query.before).bind(&query.id).bind(&query.search).bind(query.limit+1).fetch_all(&self.pool).await?;
+        Ok(
+            query.page(rows.into_iter().map(UserResponse::from).collect(), |v| {
+                (v.created_at, &v.id)
+            }),
+        )
     }
 
     pub async fn update(&self, id: &str, req: UpdateUserRequest) -> AppResult<UserResponse> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let mut user = users::table
-            .filter(users::id.eq(id))
-            .filter(users::is_deleted.eq(false))
-            .select(User::as_select())
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound(format!("User with id '{}' not found", id)))?;
-
-        // Apply partial updates
-        if let Some(v) = req.display_name {
-            user.display_name = v;
+        let mut q = sqlx::QueryBuilder::new(
+            "UPDATE users SET updated_at=clock_timestamp(),profile_version=profile_version+1",
+        );
+        macro_rules! patch {
+    ($($field:ident),* $(,)?)=>{$(if let Some(value)=req.$field {
+        q.push(concat!(", ",stringify!($field),"=")).push_bind(value);
+    })*}
+ }
+        patch!(
+            display_name,
+            email,
+            phone,
+            avatar,
+            first_name,
+            last_name,
+            avatar_type,
+            permanent_avatar,
+            country_code,
+            region,
+            location,
+            address,
+            affiliation,
+            title,
+            homepage,
+            bio,
+            id_card_type,
+            id_card,
+            real_name,
+            tag,
+            language,
+            gender,
+            birthday,
+            education,
+            score,
+            karma,
+            signup_application,
+            properties,
+            custom,
+            groups,
+            managed_accounts,
+            ip_whitelist
+        );
+        q.push(" WHERE NOT is_deleted AND id=").push_bind(id);
+        if let Some(version) = req.profile_version {
+            q.push(" AND profile_version=").push_bind(version);
         }
-        if let Some(v) = req.email {
-            user.email = Some(v);
+        q.push(" RETURNING *");
+        let updated = q
+            .build_query_as::<User>()
+            .fetch_optional(&self.pool)
+            .await?;
+        match updated {
+            Some(u) => Ok(u.into()),
+            None if req.profile_version.is_some() => Err(AppError::Conflict(
+                "User changed since it was loaded".into(),
+            )),
+            None => Err(AppError::NotFound("User not found".into())),
         }
-        if let Some(v) = req.phone {
-            user.phone = Some(v);
-        }
-        if let Some(v) = req.avatar {
-            user.avatar = Some(v);
-        }
-        if let Some(v) = req.is_admin {
-            user.is_admin = v;
-        }
-        if let Some(v) = req.first_name {
-            user.first_name = Some(v);
-        }
-        if let Some(v) = req.last_name {
-            user.last_name = Some(v);
-        }
-        if let Some(v) = req.avatar_type {
-            user.avatar_type = Some(v);
-        }
-        if let Some(v) = req.permanent_avatar {
-            user.permanent_avatar = Some(v);
-        }
-        if let Some(v) = req.country_code {
-            user.country_code = Some(v);
-        }
-        if let Some(v) = req.region {
-            user.region = Some(v);
-        }
-        if let Some(v) = req.location {
-            user.location = Some(v);
-        }
-        if let Some(v) = req.address {
-            user.address = Some(v);
-        }
-        if let Some(v) = req.affiliation {
-            user.affiliation = Some(v);
-        }
-        if let Some(v) = req.title {
-            user.title = Some(v);
-        }
-        if let Some(v) = req.homepage {
-            user.homepage = Some(v);
-        }
-        if let Some(v) = req.bio {
-            user.bio = Some(v);
-        }
-        if let Some(v) = req.id_card_type {
-            user.id_card_type = Some(v);
-        }
-        if let Some(v) = req.id_card {
-            user.id_card = Some(v);
-        }
-        if let Some(v) = req.real_name {
-            user.real_name = Some(v);
-        }
-        if let Some(v) = req.tag {
-            user.tag = Some(v);
-        }
-        if let Some(v) = req.language {
-            user.language = Some(v);
-        }
-        if let Some(v) = req.gender {
-            user.gender = Some(v);
-        }
-        if let Some(v) = req.birthday {
-            user.birthday = Some(v);
-        }
-        if let Some(v) = req.education {
-            user.education = Some(v);
-        }
-        if let Some(v) = req.score {
-            user.score = v;
-        }
-        if let Some(v) = req.karma {
-            user.karma = v;
-        }
-        if let Some(v) = req.is_forbidden {
-            user.is_forbidden = v;
-        }
-        if let Some(v) = req.is_verified {
-            user.is_verified = v;
-        }
-        if let Some(v) = req.signup_application {
-            user.signup_application = Some(v);
-        }
-        if let Some(v) = req.properties {
-            user.properties = Some(v);
-        }
-        if let Some(v) = req.custom {
-            user.custom = Some(v);
-        }
-        if let Some(v) = req.groups {
-            user.groups = Some(v);
-        }
-        if let Some(v) = req.managed_accounts {
-            user.managed_accounts = Some(v);
-        }
-        if let Some(v) = req.ip_whitelist {
-            user.ip_whitelist = Some(v);
-        }
-        if let Some(v) = req.need_update_password {
-            user.need_update_password = v;
-        }
-        if let Some(password) = req.password {
-            user.password_hash = Self::hash_password(&password)?;
-            user.password_type = Some("argon2".to_string());
-            user.password_salt = None;
-            user.last_change_password_time = Some(Utc::now().to_rfc3339());
-            user.need_update_password = false;
-        }
-        user.updated_at = Utc::now();
-
-        let updated_user = diesel::update(users::table.filter(users::id.eq(id)))
-            .set((
-                users::display_name.eq(&user.display_name),
-                users::email.eq(&user.email),
-                users::phone.eq(&user.phone),
-                users::avatar.eq(&user.avatar),
-                users::is_admin.eq(user.is_admin),
-                users::password_hash.eq(&user.password_hash),
-                users::password_type.eq(&user.password_type),
-                users::password_salt.eq(&user.password_salt),
-                users::last_change_password_time.eq(&user.last_change_password_time),
-                users::first_name.eq(&user.first_name),
-                users::last_name.eq(&user.last_name),
-                users::avatar_type.eq(&user.avatar_type),
-                users::permanent_avatar.eq(&user.permanent_avatar),
-                users::country_code.eq(&user.country_code),
-                users::region.eq(&user.region),
-                users::location.eq(&user.location),
-                users::address.eq(&user.address),
-                users::affiliation.eq(&user.affiliation),
-                users::title.eq(&user.title),
-                users::homepage.eq(&user.homepage),
-                users::bio.eq(&user.bio),
-                users::id_card_type.eq(&user.id_card_type),
-                users::id_card.eq(&user.id_card),
-                users::real_name.eq(&user.real_name),
-                users::tag.eq(&user.tag),
-                users::language.eq(&user.language),
-                users::gender.eq(&user.gender),
-                users::birthday.eq(&user.birthday),
-                users::education.eq(&user.education),
-                users::score.eq(user.score),
-                users::karma.eq(user.karma),
-                users::is_forbidden.eq(user.is_forbidden),
-                users::is_verified.eq(user.is_verified),
-                users::signup_application.eq(&user.signup_application),
-                users::properties.eq(&user.properties),
-                users::custom.eq(&user.custom),
-                users::groups.eq(&user.groups),
-                users::managed_accounts.eq(&user.managed_accounts),
-                users::ip_whitelist.eq(&user.ip_whitelist),
-                users::need_update_password.eq(user.need_update_password),
-                users::updated_at.eq(user.updated_at),
-            ))
-            .returning(User::as_returning())
-            .get_result(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        Ok(updated_user.into())
+    }
+    pub async fn change_access(
+        &self,
+        id: &str,
+        req: crate::models::user::ChangeUserAccess,
+    ) -> AppResult<UserResponse> {
+        let row = sqlx::query_as::<_, User>(
+            "UPDATE users SET is_admin=COALESCE($3,is_admin),
+        is_forbidden=COALESCE($4,is_forbidden),is_verified=COALESCE($5,is_verified),
+        need_update_password=COALESCE($6,need_update_password),
+        updated_at=now(),profile_version=profile_version+1
+        WHERE id=$1 AND NOT is_deleted AND profile_version=$2 RETURNING *",
+        )
+        .bind(id)
+        .bind(req.profile_version)
+        .bind(req.is_admin)
+        .bind(req.is_forbidden)
+        .bind(req.is_verified)
+        .bind(req.need_update_password)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| AppError::Conflict("User changed since it was loaded".into()))?;
+        Ok(row.into())
     }
 
     pub async fn delete(&self, id: &str) -> AppResult<()> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let now = Utc::now();
-
-        let count = diesel::update(
-            users::table
-                .filter(users::id.eq(id))
-                .filter(users::is_deleted.eq(false)),
+        if sqlx::query(
+            "UPDATE users SET is_deleted=true,updated_at=now() WHERE id=$1 AND NOT is_deleted",
         )
-        .set((users::is_deleted.eq(true), users::updated_at.eq(now)))
-        .execute(&mut conn)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        if count == 0 {
-            return Err(AppError::NotFound(format!(
-                "User with id '{}' not found",
-                id
-            )));
+        .bind(id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 0
+        {
+            return Err(AppError::NotFound("Record not found".into()));
         }
-
         Ok(())
     }
 
-    /// Update sign-in tracking fields after login attempt
     pub async fn update_signin_tracking(
         &self,
         id: &str,
         success: bool,
         ip: Option<&str>,
     ) -> AppResult<()> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let now_str = Utc::now().to_rfc3339();
-        let now = Utc::now();
-
+        let now = Utc::now().to_rfc3339();
         if success {
-            diesel::update(users::table.filter(users::id.eq(id)))
-                .set((
-                    users::last_signin_time.eq(&now_str),
-                    users::last_signin_ip.eq(ip),
-                    users::signin_wrong_times.eq(0),
-                    users::is_online.eq(true),
-                    users::updated_at.eq(now),
-                ))
-                .execute(&mut conn)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
+            sqlx::query("UPDATE users SET last_signin_time=$2,last_signin_ip=$3,signin_wrong_times=0,is_online=true,updated_at=now() WHERE id=$1").bind(id).bind(now).bind(ip).execute(&self.pool).await?;
         } else {
-            // For incrementing signin_wrong_times we use a raw SQL expression
-            diesel::sql_query(
-                "UPDATE users SET last_signin_wrong_time = $1, signin_wrong_times = signin_wrong_times + 1, updated_at = NOW() WHERE id = $2"
-            )
-            .bind::<diesel::sql_types::Text, _>(&now_str)
-            .bind::<diesel::sql_types::Text, _>(id)
-            .execute(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+            sqlx::query("UPDATE users SET last_signin_wrong_time=$2,signin_wrong_times=signin_wrong_times+1,updated_at=now() WHERE id=$1").bind(id).bind(now).execute(&self.pool).await?;
         }
         Ok(())
     }
-
-    /// Set user online/offline status
     pub async fn set_online_status(&self, id: &str, online: bool) -> AppResult<()> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        diesel::update(users::table.filter(users::id.eq(id)))
-            .set((
-                users::is_online.eq(online),
-                users::updated_at.eq(Utc::now()),
-            ))
-            .execute(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        sqlx::query("UPDATE users SET is_online=$2,updated_at=now() WHERE id=$1")
+            .bind(id)
+            .bind(online)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
-
-    /// Link a social provider to a user
     pub async fn link_provider(
         &self,
         id: &str,
         provider_name: &str,
         provider_user_id: &str,
     ) -> AppResult<()> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        // JSONB operations require raw SQL
-        diesel::sql_query(
-            r#"
-            UPDATE users SET
-                provider_ids = COALESCE(provider_ids, '{}'::jsonb) || jsonb_build_object($1::text, $2::text),
-                updated_at = NOW()
-            WHERE id = $3
-            "#,
-        )
-        .bind::<diesel::sql_types::Text, _>(provider_name)
-        .bind::<diesel::sql_types::Text, _>(provider_user_id)
-        .bind::<diesel::sql_types::Text, _>(id)
-        .execute(&mut conn)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        sqlx::query("UPDATE users SET provider_ids=coalesce(provider_ids,'{}'::jsonb)||jsonb_build_object($2::text,$3::text),updated_at=now() WHERE id=$1").bind(id).bind(provider_name).bind(provider_user_id).execute(&self.pool).await?;
         Ok(())
     }
-
-    /// Unlink a social provider from a user
     pub async fn unlink_provider(&self, id: &str, provider_name: &str) -> AppResult<()> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        diesel::sql_query(
-            r#"
-            UPDATE users SET
-                provider_ids = provider_ids - $1,
-                updated_at = NOW()
-            WHERE id = $2
-            "#,
+        sqlx::query(
+            "UPDATE users SET provider_ids=provider_ids-$2::text,updated_at=now() WHERE id=$1",
         )
-        .bind::<diesel::sql_types::Text, _>(provider_name)
-        .bind::<diesel::sql_types::Text, _>(id)
-        .execute(&mut conn)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        .bind(id)
+        .bind(provider_name)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }

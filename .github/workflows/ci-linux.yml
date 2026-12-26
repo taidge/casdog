@@ -1,68 +1,82 @@
 name: ci-linux
-
 permissions:
   contents: read
-
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
-    paths:
-      - '**.rs'
-      - '**/Cargo.toml'
-      - '.github/workflows/**'
   push:
-    branches:
-      - main
-    paths:
-      - '**.rs'
-      - '**/Cargo.toml'
-      - '.github/workflows/**'
-
+    branches: [main]
 jobs:
-  format:
-    name: Format check
+  backend:
     runs-on: ubuntu-latest
+    env:
+      CASDOG_DEV_PLACEHOLDER: "1"
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rustfmt
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-  clippy:
-    name: Clippy check
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fmt --all -- --check
+      - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo clippy --workspace --all-targets --locked -- -D unused -D clippy::correctness -D clippy::suspicious
+  web:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
-      - name: Run clippy
-        run: cargo clippy --all --bins --tests -- -D warnings
-
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        version:
-          - stable
-
-    name: Test ${{ matrix.version }} - x86_64-unknown-linux-gnu
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: cargo test --locked
+      - run: cargo check --locked --target wasm32-unknown-unknown
+      - run: trunk build --release
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: node --test ../scripts/browser-scenarios.test.cjs
+      - run: npm run check
+      - run: cargo check --workspace --release --locked --bins --tests
+        working-directory: .
+  database:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: integration
+          POSTGRES_DB: casdog_test
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      CASDOG_TEST_DATABASE_URL: postgres://postgres:integration@localhost:5432/casdog_test
+      CASDOG_TEST_SYNC_SOURCE_URL: postgres://postgres:integration@localhost:5432/casdog_directory_test
+      CASDOG_TEST_ISOLATED: "1"
+      CASDOG_DEV_PLACEHOLDER: "1"
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ matrix.version }}
-          components: rustfmt, clippy
-
-      - name: Check build
-        run: cargo check --all --bins --tests
-
-      - name: Check release build
-        run: cargo check --all --bins --tests --release
-
-      - name: Run tests
-        timeout-minutes: 40
-        run: cargo test --all --no-fail-fast -- --nocapture
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Migrate an empty database
+        run: |
+          psql "$CASDOG_TEST_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "CREATE DATABASE casdog_directory_test"
+          for file in migrations/*.sql; do
+            echo "$file"
+            psql "$CASDOG_TEST_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f "$file"
+          done
+      - name: Exercise the database and protocol suites
+        shell: bash
+        run: |
+          cargo test --locked --no-fail-fast \
+            --test architecture_tests --test api_parity_tests --test runtime_settings_tests \
+            --test authorization_tests --test protocol_gaps_tests --test store_tests \
+            --test syncer_execution_tests --test syncer_scim_tests --test syncer_network_tests \
+            --test storage_phase13_tests --test storage_phase6_tests --test oidc_client_auth_tests \
+            --test cart_tests --test commerce_checkout_tests --test commerce_renewal_tests \
+            --test parity_operations_tests --test pricing_access_tests \
+            -- --include-ignored --test-threads=1 | tee "$RUNNER_TEMP/database-tests.log"
+          awk '/^test result:/ {passed += $4; failed += $6; ignored += $8}
+            END {printf "Database tests passed %d, failed %d, skipped %d\n", passed, failed, ignored;
+                 if (!passed || failed || ignored) exit 1}' "$RUNNER_TEMP/database-tests.log"

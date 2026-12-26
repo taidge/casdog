@@ -1,11 +1,10 @@
-use crate::diesel_pool::DieselPool;
 use salvo::oapi::endpoint;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
 
 use crate::error::AppError;
 use crate::models::{
-    CreateUserRequest, UpdateUserRequest, UserListResponse, UserQuery, UserResponse,
+    CreateUserRequest, PageQuery, UpdateUserRequest, UserListResponse, UserResponse,
 };
 use crate::services::UserService;
 
@@ -14,7 +13,7 @@ use crate::services::UserService;
     tags("Users"),
     parameters(
         ("owner" = Option<String>, Query, description = "Filter by owner/organization"),
-        ("page" = Option<i64>, Query, description = "Page number"),
+        ("cursor" = Option<String>, Query), ("q" = Option<String>, Query),
         ("page_size" = Option<i64>, Query, description = "Page size")
     ),
     responses(
@@ -27,29 +26,21 @@ pub async fn list_users(
     req: &mut Request,
 ) -> Result<Json<UserListResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let user_service = UserService::new(pool);
 
     let principal = crate::hoops::authz::Principal::from_depot(depot)?;
-    if !principal.admin {
-        let user = user_service.get_by_id(&principal.id).await?;
-        return Ok(Json(UserListResponse {
-            data: vec![user],
-            total: 1,
-            page: 1,
-            page_size: 1,
-        }));
-    }
-
-    let query = UserQuery {
-        owner: req.query("owner"),
-        page: req.query("page"),
-        page_size: req.query("page_size"),
-    };
-
-    let response = user_service.list(query).await?;
+    let query = PageQuery::new(req.query("q"), req.query("cursor"), req.query("page_size"))?;
+    let owner = req.query::<String>("owner");
+    let response = user_service
+        .list(
+            owner.as_deref(),
+            (!principal.admin).then_some(principal.id.as_str()),
+            query,
+        )
+        .await?;
     Ok(Json(response))
 }
 
@@ -68,7 +59,7 @@ pub async fn create_user(
     req: JsonBody<CreateUserRequest>,
 ) -> Result<Json<UserResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let user_service = UserService::new(pool);
@@ -93,7 +84,7 @@ pub async fn get_user(
     id: PathParam<String>,
 ) -> Result<Json<UserResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let user_service = UserService::new(pool);
@@ -120,7 +111,7 @@ pub async fn update_user(
     req: JsonBody<UpdateUserRequest>,
 ) -> Result<Json<UserResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let user_service = UserService::new(pool);
@@ -138,20 +129,39 @@ pub async fn update_user(
         ("id" = String, Path, description = "User ID")
     ),
     responses(
-        (status_code = 200, description = "User deleted"),
+        (status_code = 204, description = "User deleted"),
         (status_code = 404, description = "User not found")
     )
 )]
-pub async fn delete_user(
-    depot: &mut Depot,
-    id: PathParam<String>,
-) -> Result<&'static str, AppError> {
+pub async fn delete_user(depot: &mut Depot, id: PathParam<String>) -> Result<StatusCode, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let user_service = UserService::new(pool);
 
     user_service.delete(&id.into_inner()).await?;
-    Ok("User deleted")
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[endpoint(tags("Users"))]
+pub async fn change_access(
+    depot: &mut Depot,
+    id: PathParam<String>,
+    req: JsonBody<crate::models::user::ChangeUserAccess>,
+) -> Result<Json<UserResponse>, AppError> {
+    let principal = crate::hoops::authz::Principal::from_depot(depot)?;
+    if !principal.admin {
+        return Err(AppError::Authorization("Administrator required".into()));
+    }
+    let pool = depot
+        .get_typed::<sqlx::PgPool>()
+        .map_err(|_| AppError::Internal("Database unavailable".into()))?;
+    let target = crate::hoops::authz::stored_object(pool, "users", &id).await?;
+    principal.check_owner(&target, "users")?;
+    Ok(Json(
+        UserService::new(pool.clone())
+            .change_access(&id, req.into_inner())
+            .await?,
+    ))
 }

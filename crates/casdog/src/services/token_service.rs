@@ -1,17 +1,13 @@
 use chrono::Utc;
-use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
 use rand::Rng;
 use uuid::Uuid;
 
 use crate::config::AppConfig;
-use crate::diesel_pool::DieselPool;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     Application, CreateTokenRequest, IntrospectResponse, OAuthTokenResponse, Token, TokenResponse,
     UpdateTokenRequest,
 };
-use crate::schema::tokens;
 use crate::services::UserService;
 use crate::services::id_token_service::IdTokenService;
 
@@ -19,128 +15,60 @@ pub struct TokenService;
 
 impl TokenService {
     pub async fn list(
-        pool: &DieselPool,
+        pool: &sqlx::PgPool,
         owner: Option<&str>,
         page: i64,
         page_size: i64,
     ) -> AppResult<(Vec<TokenResponse>, i64)> {
-        let offset = (page - 1) * page_size;
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let (token_list, total): (Vec<Token>, i64) = if let Some(owner) = owner {
-            let token_list = tokens::table
-                .filter(tokens::owner.eq(owner))
-                .order(tokens::created_at.desc())
-                .limit(page_size)
-                .offset(offset)
-                .select(Token::as_select())
-                .load(&mut conn)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-
-            let total: i64 = tokens::table
-                .filter(tokens::owner.eq(owner))
-                .count()
-                .get_result(&mut conn)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-
-            (token_list, total)
-        } else {
-            let token_list = tokens::table
-                .order(tokens::created_at.desc())
-                .limit(page_size)
-                .offset(offset)
-                .select(Token::as_select())
-                .load(&mut conn)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-
-            let total: i64 = tokens::table
-                .count()
-                .get_result(&mut conn)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-
-            (token_list, total)
-        };
-
+        let page_size = page_size.clamp(1, 100);
+        let offset = (page.max(1) - 1)
+            .checked_mul(page_size)
+            .ok_or_else(|| AppError::Validation("Invalid page".into()))?;
+        let token_list=sqlx::query_as::<_,Token>("SELECT * FROM tokens WHERE $1::text IS NULL OR owner=$1 ORDER BY created_at DESC,id LIMIT $2 OFFSET $3").bind(owner).bind(page_size).bind(offset).fetch_all(pool).await?;
+        let total =
+            sqlx::query_scalar("SELECT count(*) FROM tokens WHERE $1::text IS NULL OR owner=$1")
+                .bind(owner)
+                .fetch_one(pool)
+                .await?;
         Ok((token_list.into_iter().map(Into::into).collect(), total))
     }
-
-    pub async fn get_by_id(pool: &DieselPool, id: &str) -> AppResult<TokenResponse> {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let token = tokens::table
-            .filter(tokens::id.eq(id))
-            .select(Token::as_select())
-            .first(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        Ok(token.into())
+    pub async fn get_by_id(pool: &sqlx::PgPool, id: &str) -> AppResult<TokenResponse> {
+        let row = sqlx::query_as::<_, Token>("SELECT * FROM tokens WHERE id=$1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Token not found".into()))?;
+        Ok(row.into())
     }
-
-    pub async fn get_by_access_token(pool: &DieselPool, access_token: &str) -> AppResult<Token> {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let token = tokens::table
-            .filter(tokens::access_token.eq(access_token))
-            .select(Token::as_select())
-            .first(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        Ok(token)
+    pub async fn get_by_access_token(pool: &sqlx::PgPool, access_token: &str) -> AppResult<Token> {
+        let row = sqlx::query_as::<_, Token>("SELECT * FROM tokens WHERE access_token=$1")
+            .bind(access_token)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Token not found".into()))?;
+        Ok(row)
     }
-
-    pub async fn get_by_refresh_token(pool: &DieselPool, refresh_token: &str) -> AppResult<Token> {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let token = tokens::table
-            .filter(tokens::refresh_token.eq(refresh_token))
-            .select(Token::as_select())
-            .first(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        Ok(token)
+    pub async fn get_by_refresh_token(
+        pool: &sqlx::PgPool,
+        refresh_token: &str,
+    ) -> AppResult<Token> {
+        let row = sqlx::query_as::<_, Token>("SELECT * FROM tokens WHERE refresh_token=$1")
+            .bind(refresh_token)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Token not found".into()))?;
+        Ok(row)
     }
-
-    pub async fn get_by_code(pool: &DieselPool, code: &str) -> AppResult<Token> {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let token = tokens::table
-            .filter(tokens::code.eq(code))
-            .filter(tokens::code_is_used.eq(false))
-            .select(Token::as_select())
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| {
-                AppError::Authentication("Invalid or expired authorization code".to_string())
-            })?;
-
-        Ok(token)
+    pub async fn get_by_code(pool: &sqlx::PgPool, code: &str) -> AppResult<Token> {
+        let row =
+            sqlx::query_as::<_, Token>("SELECT * FROM tokens WHERE code=$1 AND NOT code_is_used")
+                .bind(code)
+                .fetch_optional(pool)
+                .await?
+                .ok_or_else(|| AppError::Authentication("Invalid authorization code".into()))?;
+        Ok(row)
     }
-
-    pub async fn create(pool: &DieselPool, req: CreateTokenRequest) -> AppResult<TokenResponse> {
+    pub async fn create(pool: &sqlx::PgPool, req: CreateTokenRequest) -> AppResult<TokenResponse> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now();
         let access_token = Self::generate_token();
@@ -148,103 +76,39 @@ impl TokenService {
         let expires_in = req.expires_in.unwrap_or(3600 * 24);
         let scope = req.scope.unwrap_or_else(|| "openid profile".to_string());
 
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let token = diesel::insert_into(tokens::table)
-            .values((
-                tokens::id.eq(&id),
-                tokens::owner.eq(&req.owner),
-                tokens::name.eq(&req.name),
-                tokens::created_at.eq(now),
-                tokens::application.eq(&req.application),
-                tokens::organization.eq(&req.organization),
-                tokens::user_id.eq(&req.user),
-                tokens::access_token.eq(&access_token),
-                tokens::refresh_token.eq(&refresh_token),
-                tokens::expires_in.eq(expires_in),
-                tokens::scope.eq(&scope),
-                tokens::token_type.eq("Bearer"),
-                tokens::code_is_used.eq(false),
-            ))
-            .returning(Token::as_returning())
-            .get_result(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
+        let token=sqlx::query_as::<_, Token>("INSERT INTO tokens (id, owner, name, created_at, application, organization, user_id, access_token, refresh_token, expires_in, scope, token_type, code_is_used) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *")
+.bind(&id)
+.bind(&req.owner)
+.bind(&req.name)
+.bind(now)
+.bind(&req.application)
+.bind(&req.organization)
+.bind(&req.user)
+.bind(&access_token)
+.bind(&refresh_token)
+.bind(expires_in)
+.bind(&scope)
+.bind("Bearer")
+.bind(false).fetch_one(pool).await?;
         Ok(token.into())
     }
-
     pub async fn update(
-        pool: &DieselPool,
+        pool: &sqlx::PgPool,
         id: &str,
         req: UpdateTokenRequest,
     ) -> AppResult<TokenResponse> {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        // Fetch current token, apply changes, write back
-        let mut token = tokens::table
-            .filter(tokens::id.eq(id))
-            .select(Token::as_select())
-            .first(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        if let Some(ref scope) = req.scope {
-            token.scope = scope.clone();
-        }
-        if let Some(expires_in) = req.expires_in {
-            token.expires_in = expires_in;
-        }
-
-        let token = diesel::update(tokens::table.filter(tokens::id.eq(id)))
-            .set((
-                tokens::scope.eq(&token.scope),
-                tokens::expires_in.eq(token.expires_in),
-            ))
-            .returning(Token::as_returning())
-            .get_result(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
+        let token=sqlx::query_as::<_,Token>("UPDATE tokens SET scope=coalesce($2,scope),expires_in=coalesce($3,expires_in) WHERE id=$1 RETURNING *").bind(id).bind(req.scope).bind(req.expires_in).fetch_one(pool).await?;
         Ok(token.into())
     }
-
-    pub async fn delete(pool: &DieselPool, id: &str) -> AppResult<()> {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        diesel::delete(tokens::table.filter(tokens::id.eq(id)))
-            .execute(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
+    pub async fn delete(pool: &sqlx::PgPool, id: &str) -> AppResult<()> {
+        sqlx::query("DELETE FROM tokens WHERE id=$1")
+            .bind(id)
+            .execute(pool)
+            .await?;
         Ok(())
     }
-
-    pub async fn delete_by_access_token(pool: &DieselPool, access_token: &str) -> AppResult<()> {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        diesel::delete(tokens::table.filter(tokens::access_token.eq(access_token)))
-            .execute(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        Ok(())
-    }
-
     pub async fn persist_issued_access_token(
-        pool: &DieselPool,
+        pool: &mut sqlx::PgConnection,
         owner: &str,
         name: &str,
         application: &str,
@@ -258,51 +122,31 @@ impl TokenService {
         let now = Utc::now();
         let scope = scope.unwrap_or("openid profile");
 
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let token = diesel::insert_into(tokens::table)
-            .values((
-                tokens::id.eq(&id),
-                tokens::owner.eq(owner),
-                tokens::name.eq(name),
-                tokens::created_at.eq(now),
-                tokens::application.eq(application),
-                tokens::organization.eq(organization),
-                tokens::user_id.eq(user_id),
-                tokens::access_token.eq(access_token),
-                tokens::expires_in.eq(expires_in),
-                tokens::scope.eq(scope),
-                tokens::token_type.eq("Bearer"),
-                tokens::code_is_used.eq(false),
-            ))
-            .returning(Token::as_returning())
-            .get_result(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
+        let token=sqlx::query_as::<_, Token>("INSERT INTO tokens (id, owner, name, created_at, application, organization, user_id, access_token, expires_in, scope, token_type, code_is_used) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *")
+.bind(&id)
+.bind(owner)
+.bind(name)
+.bind(now)
+.bind(application)
+.bind(organization)
+.bind(user_id)
+.bind(access_token)
+.bind(expires_in)
+.bind(scope)
+.bind("Bearer")
+.bind(false).fetch_one(pool).await?;
         Ok(token.into())
     }
-
-    pub async fn delete_by_user(pool: &DieselPool, user_id: &str) -> AppResult<u64> {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let count = diesel::delete(tokens::table.filter(tokens::user_id.eq(user_id)))
-            .execute(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        Ok(count as u64)
+    pub async fn delete_by_user(pool: &sqlx::PgPool, user_id: &str) -> AppResult<u64> {
+        Ok(sqlx::query("DELETE FROM tokens WHERE user_id=$1")
+            .bind(user_id)
+            .execute(pool)
+            .await?
+            .rows_affected())
     }
-
     /// Create an authorization code for the OAuth code flow
     pub async fn create_authorization_code(
-        pool: &DieselPool,
+        pool: &sqlx::PgPool,
         application: &Application,
         user_id: &str,
         scope: &str,
@@ -335,42 +179,29 @@ impl TokenService {
         let code = Self::generate_token();
         let now = Utc::now();
 
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        diesel::insert_into(tokens::table)
-            .values((
-                tokens::id.eq(&id),
-                tokens::owner.eq(&application.owner),
-                tokens::name.eq(&format!("code_{}", id)),
-                tokens::created_at.eq(now),
-                tokens::application.eq(&application.name),
-                tokens::organization.eq(&application.organization),
-                tokens::user_id.eq(user_id),
-                tokens::code.eq(&code),
-                tokens::access_token.eq(""),
-                tokens::expires_in.eq(0i64),
-                tokens::scope.eq(scope),
-                tokens::token_type.eq("Bearer"),
-                tokens::code_challenge.eq(code_challenge),
-                tokens::code_challenge_method.eq(code_challenge_method),
-                tokens::code_is_used.eq(false),
-                tokens::code_expire_in.eq(Some(300i64)),
-                tokens::nonce.eq(nonce),
-                tokens::redirect_uri.eq(Some(redirect_uri)),
-            ))
-            .execute(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
+        sqlx::query("INSERT INTO tokens (id, owner, name, created_at, application, organization, user_id, code, access_token, expires_in, scope, token_type, code_challenge, code_challenge_method, code_is_used, code_expire_in, nonce, redirect_uri) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)")
+.bind(&id)
+.bind(&application.owner)
+.bind(&format!("code_{}", id))
+.bind(now)
+.bind(&application.name)
+.bind(&application.organization)
+.bind(user_id)
+.bind(&code)
+.bind("")
+.bind(0i64)
+.bind(scope)
+.bind("Bearer")
+.bind(code_challenge)
+.bind(code_challenge_method)
+.bind(false)
+.bind(Some(300i64))
+.bind(nonce)
+.bind(Some(redirect_uri)).execute(pool).await?;
         Ok(code)
     }
-
-    /// Exchange an authorization code for tokens
     pub async fn exchange_authorization_code(
-        pool: &DieselPool,
+        pool: &sqlx::PgPool,
         application: &Application,
         code: &str,
         redirect_uri: Option<&str>,
@@ -441,37 +272,17 @@ impl TokenService {
         let refresh_token = Self::generate_token();
         let expires_in = application.expire_in_hours as i64 * 3600;
 
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let consumed = diesel::update(
-            tokens::table
-                .filter(tokens::id.eq(&token.id))
-                .filter(tokens::code_is_used.eq(false)),
-        )
-        .set((
-            tokens::code_is_used.eq(true),
-            tokens::access_token.eq(&access_token),
-            tokens::refresh_token.eq(&refresh_token),
-            tokens::expires_in.eq(expires_in),
-            tokens::created_at.eq(Utc::now()),
-        ))
-        .execute(&mut conn)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        let consumed=sqlx::query("UPDATE tokens SET code_is_used=true,access_token=$2,refresh_token=$3,expires_in=$4,created_at=NOW() WHERE id=$1 AND NOT code_is_used").bind(&token.id).bind(&access_token).bind(&refresh_token).bind(expires_in).execute(pool).await?.rows_affected();
         if consumed != 1 {
             return Err(AppError::Authentication(
                 "Authorization code already consumed".into(),
             ));
         }
-        drop(conn);
 
         // Generate ID token if scope includes openid
         let id_token = if token.scope.split_whitespace().any(|s| s == "openid") {
             let id_token = IdTokenService::generate_id_token(
-                pool,
+                &mut *pool.acquire().await?,
                 &token.user,
                 &token.user,
                 &application.client_id,
@@ -497,7 +308,7 @@ impl TokenService {
 
     /// Refresh an access token
     pub async fn refresh_access_token(
-        pool: &DieselPool,
+        pool: &sqlx::PgPool,
         application: &Application,
         refresh_token_str: &str,
     ) -> AppResult<OAuthTokenResponse> {
@@ -530,37 +341,17 @@ impl TokenService {
         let new_refresh_token = Self::generate_token();
         let expires_in = application.expire_in_hours as i64 * 3600;
 
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let consumed = diesel::update(
-            tokens::table
-                .filter(tokens::id.eq(&token.id))
-                .filter(tokens::refresh_token.eq(refresh_token_str)),
-        )
-        .set((
-            tokens::access_token.eq(&new_access_token),
-            tokens::refresh_token.eq(&new_refresh_token),
-            tokens::expires_in.eq(expires_in),
-            tokens::created_at.eq(Utc::now()),
-        ))
-        .execute(&mut conn)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
+        let consumed=sqlx::query("UPDATE tokens SET access_token=$2,refresh_token=$3,expires_in=$4,created_at=NOW() WHERE id=$1 AND refresh_token=$5").bind(&token.id).bind(&new_access_token).bind(&new_refresh_token).bind(expires_in).bind(refresh_token_str).execute(pool).await?.rows_affected();
         if consumed != 1 {
             return Err(AppError::Authentication(
                 "Refresh token already consumed".into(),
             ));
         }
-        drop(conn);
 
         // Generate ID token if scope includes openid
         let id_token = if token.scope.split_whitespace().any(|s| s == "openid") {
             let id_token = IdTokenService::generate_id_token(
-                pool,
+                &mut *pool.acquire().await?,
                 &token.user,
                 &token.user,
                 &application.client_id,
@@ -586,7 +377,7 @@ impl TokenService {
 
     /// Client credentials grant - creates a token for the application itself
     pub async fn exchange_client_credentials(
-        pool: &DieselPool,
+        pool: &sqlx::PgPool,
         application: &Application,
         scope: Option<&str>,
     ) -> AppResult<OAuthTokenResponse> {
@@ -596,30 +387,19 @@ impl TokenService {
         let scope = scope.unwrap_or("openid profile");
         let now = Utc::now();
 
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        diesel::insert_into(tokens::table)
-            .values((
-                tokens::id.eq(&id),
-                tokens::owner.eq(&application.owner),
-                tokens::name.eq(&format!("client_cred_{}", id)),
-                tokens::created_at.eq(now),
-                tokens::application.eq(&application.name),
-                tokens::organization.eq(&application.organization),
-                tokens::user_id.eq(""),
-                tokens::access_token.eq(&access_token),
-                tokens::expires_in.eq(expires_in),
-                tokens::scope.eq(scope),
-                tokens::token_type.eq("Bearer"),
-                tokens::code_is_used.eq(false),
-            ))
-            .execute(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
+        sqlx::query("INSERT INTO tokens (id, owner, name, created_at, application, organization, user_id, access_token, expires_in, scope, token_type, code_is_used) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)")
+.bind(&id)
+.bind(&application.owner)
+.bind(&format!("client_cred_{}", id))
+.bind(now)
+.bind(&application.name)
+.bind(&application.organization)
+.bind("")
+.bind(&access_token)
+.bind(expires_in)
+.bind(scope)
+.bind("Bearer")
+.bind(false).execute(pool).await?;
         Ok(OAuthTokenResponse {
             access_token,
             token_type: "Bearer".to_string(),
@@ -632,7 +412,7 @@ impl TokenService {
 
     /// Password grant - authenticates user and creates tokens
     pub async fn exchange_password(
-        pool: &DieselPool,
+        pool: &sqlx::PgPool,
         application: &Application,
         username: &str,
         password: &str,
@@ -654,24 +434,13 @@ impl TokenService {
                 "Interactive sign-in required".into(),
             ));
         }
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        use diesel::sql_types::{Bool, Text};
-        #[derive(diesel::QueryableByName)]
-        struct MfaCheck {
-            #[diesel(sql_type = Bool)]
-            enabled: bool,
-        }
-        let mfa: MfaCheck = diesel::sql_query(
-            "SELECT EXISTS(SELECT 1 FROM user_mfa WHERE user_id=$1 AND is_enabled=true) AS enabled",
+        let mfa: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM user_mfa WHERE user_id=$1 AND is_enabled)",
         )
-        .bind::<Text, _>(&user.id)
-        .get_result(&mut conn)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-        if mfa.enabled
+        .bind(&user.id)
+        .fetch_one(pool)
+        .await?;
+        if mfa
             || !crate::services::PasswordService::verify_password(
                 password,
                 &user.password_hash,
@@ -693,31 +462,24 @@ impl TokenService {
         let scope = scope.unwrap_or("openid profile");
         let now = Utc::now();
 
-        diesel::insert_into(tokens::table)
-            .values((
-                tokens::id.eq(&id),
-                tokens::owner.eq(&application.owner),
-                tokens::name.eq(&format!("password_{}", id)),
-                tokens::created_at.eq(now),
-                tokens::application.eq(&application.name),
-                tokens::organization.eq(&application.organization),
-                tokens::user_id.eq(&user_id),
-                tokens::access_token.eq(&access_token),
-                tokens::refresh_token.eq(&refresh_token),
-                tokens::expires_in.eq(expires_in),
-                tokens::scope.eq(scope),
-                tokens::token_type.eq("Bearer"),
-                tokens::code_is_used.eq(false),
-            ))
-            .execute(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        drop(conn);
+        sqlx::query("INSERT INTO tokens (id, owner, name, created_at, application, organization, user_id, access_token, refresh_token, expires_in, scope, token_type, code_is_used) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)")
+.bind(&id)
+.bind(&application.owner)
+.bind(&format!("password_{}", id))
+.bind(now)
+.bind(&application.name)
+.bind(&application.organization)
+.bind(&user_id)
+.bind(&access_token)
+.bind(&refresh_token)
+.bind(expires_in)
+.bind(scope)
+.bind("Bearer")
+.bind(false).execute(pool).await?;
         // Generate ID token if scope includes openid
         let id_token = if scope.split_whitespace().any(|s| s == "openid") {
             let id_token = IdTokenService::generate_id_token(
-                pool,
+                &mut *pool.acquire().await?,
                 &user_id,
                 &user_name,
                 &application.client_id,
@@ -743,7 +505,7 @@ impl TokenService {
 
     /// RFC 7662 Token Introspection
     pub async fn introspect_token(
-        pool: &DieselPool,
+        pool: &sqlx::PgPool,
         token_str: &str,
         token_type_hint: Option<&str>,
     ) -> AppResult<IntrospectResponse> {
@@ -812,89 +574,48 @@ impl TokenService {
 
     /// Revoke a token
     pub async fn revoke_token(
-        pool: &DieselPool,
+        pool: &sqlx::PgPool,
         token_str: &str,
         token_type_hint: Option<&str>,
     ) -> AppResult<()> {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        match token_type_hint {
-            Some("refresh_token") => {
-                diesel::delete(tokens::table.filter(tokens::refresh_token.eq(token_str)))
-                    .execute(&mut conn)
-                    .await
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-            }
-            _ => {
-                let count =
-                    diesel::delete(tokens::table.filter(tokens::access_token.eq(token_str)))
-                        .execute(&mut conn)
-                        .await
-                        .map_err(|e| AppError::Internal(e.to_string()))?;
-                if count == 0 {
-                    diesel::delete(tokens::table.filter(tokens::refresh_token.eq(token_str)))
-                        .execute(&mut conn)
-                        .await
-                        .map_err(|e| AppError::Internal(e.to_string()))?;
-                }
-            }
+        let count = if token_type_hint == Some("refresh_token") {
+            0
+        } else {
+            sqlx::query("DELETE FROM tokens WHERE access_token=$1")
+                .bind(token_str)
+                .execute(pool)
+                .await?
+                .rows_affected()
+        };
+        if count == 0 {
+            sqlx::query("DELETE FROM tokens WHERE refresh_token=$1")
+                .bind(token_str)
+                .execute(pool)
+                .await?;
         }
         Ok(())
     }
-
-    /// Mark an authorization code as used (prevents replay attacks)
-    pub async fn mark_code_used(pool: &DieselPool, code: &str) -> AppResult<()> {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        diesel::update(
-            tokens::table
-                .filter(tokens::code.eq(code))
-                .filter(tokens::code_is_used.eq(false)),
-        )
-        .set(tokens::code_is_used.eq(true))
-        .execute(&mut conn)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
+    pub async fn mark_code_used(pool: &sqlx::PgPool, code: &str) -> AppResult<()> {
+        sqlx::query("UPDATE tokens SET code_is_used=true WHERE code=$1 AND NOT code_is_used")
+            .bind(code)
+            .execute(pool)
+            .await?;
         Ok(())
     }
-
-    /// Expire/revoke all tokens for a specific user
-    pub async fn expire_tokens_by_user(pool: &DieselPool, user_id: &str) -> AppResult<()> {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        diesel::delete(tokens::table.filter(tokens::user_id.eq(user_id)))
-            .execute(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
+    pub async fn expire_tokens_by_user(pool: &sqlx::PgPool, user_id: &str) -> AppResult<()> {
+        Self::delete_by_user(pool, user_id).await?;
         Ok(())
     }
-
-    /// Expire/revoke all tokens for a specific application
-    pub async fn expire_tokens_by_application(pool: &DieselPool, app_name: &str) -> AppResult<()> {
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        diesel::delete(tokens::table.filter(tokens::application.eq(app_name)))
-            .execute(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
+    pub async fn expire_tokens_by_application(
+        pool: &sqlx::PgPool,
+        app_name: &str,
+    ) -> AppResult<()> {
+        sqlx::query("DELETE FROM tokens WHERE application=$1")
+            .bind(app_name)
+            .execute(pool)
+            .await?;
         Ok(())
     }
-
     pub fn generate_token() -> String {
         let mut rng = rand::thread_rng();
         let bytes: Vec<u8> = (0..32).map(|_| rng.r#gen()).collect();

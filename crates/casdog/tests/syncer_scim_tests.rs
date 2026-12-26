@@ -1,5 +1,5 @@
 //! Local HTTP SCIM service + real PostgreSQL, through normal Syncer CRUD/run.
-use casdog::{config::AppConfig, diesel_pool::create_diesel_pool, models::User};
+use casdog::{config::AppConfig, models::User};
 use salvo::{
     prelude::*,
     test::{ResponseExt, TestClient},
@@ -161,6 +161,10 @@ impl Fixture {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
             AppConfig::load().unwrap();
+            let _ = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::ERROR)
+                .with_test_writer()
+                .try_init();
         });
         let url = std::env::var("CASDOG_TEST_DATABASE_URL").unwrap();
         let pool = PgPoolOptions::new()
@@ -183,12 +187,8 @@ impl Fixture {
             .unwrap();
             sqlx::query("INSERT INTO users(id,owner,name,display_name,password_hash,is_admin) VALUES($1,$2,'admin','Admin','unused',true)").bind(id).bind(org).execute(&pool).await.unwrap();
         }
-        let diesel = create_diesel_pool(&url).await.unwrap();
-        let app = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(diesel),
-        );
+        let app = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
         Self {
             pool,
             app,
@@ -234,7 +234,7 @@ impl Fixture {
         let mut response = self.request(method, path, body, false).await;
         let status = response.status_code;
         let body = response.take_string().await.unwrap();
-        assert_eq!(status, Some(StatusCode::OK), "{body}");
+        assert_eq!(status, Some(StatusCode::OK), "{method} {path}: {body}");
         serde_json::from_str(&body).unwrap()
     }
     async fn create(&self) -> String {

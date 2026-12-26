@@ -9,9 +9,6 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use sqlx::{PgPool, Pool, Postgres};
 
-use crate::diesel_pool::DieselPool;
-
-use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     ApplicationResponse, CreateApplicationRequest, IntrospectRequest, IntrospectResponse,
@@ -151,15 +148,11 @@ pub async fn signup(
     req: JsonBody<SignupRequest>,
 ) -> Result<Json<LoginResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let user_service = UserService::new(pool);
-    let pg_pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
-        .clone();
-    let auth_service = AuthService::new(user_service).with_pg_pool(pg_pool);
+    let auth_service = AuthService::new(user_service);
 
     let response = auth_service.signup(req.into_inner()).await?;
     Ok(Json(response))
@@ -179,17 +172,13 @@ pub async fn login(
     req: JsonBody<LoginRequest>,
 ) -> Result<Json<LoginResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let user_service = UserService::new(pool.clone());
-    let pg_pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
-        .clone();
-    let auth_service = AuthService::new(user_service).with_pg_pool(pg_pool);
+    let auth_service = AuthService::new(user_service);
 
-    let response = auth_service.login(&pool, req.into_inner()).await?;
+    let response = auth_service.login(req.into_inner()).await?;
     Ok(Json(response))
 }
 
@@ -212,7 +201,7 @@ pub async fn get_app_login(
     req: &mut Request,
 ) -> AppResult<Json<ApplicationResponse>> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let app_service = AppService::new(pool.clone());
@@ -282,7 +271,7 @@ pub async fn get_captcha_status(
     req: &mut Request,
 ) -> AppResult<Json<CaptchaStatusResponse>> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
 
@@ -317,10 +306,6 @@ pub async fn device_auth(
     depot: &mut Depot,
     req: &mut Request,
 ) -> AppResult<Json<serde_json::Value>> {
-    let diesel = depot
-        .get_typed::<DieselPool>()
-        .cloned()
-        .map_err(|_| AppError::Internal("Database pool unavailable".into()))?;
     let pg_pool = depot
         .get_typed::<PgPool>()
         .cloned()
@@ -352,7 +337,7 @@ pub async fn device_auth(
     let mut client_secret = value["client_secret"].as_str().map(str::to_owned);
     oauth_client_credentials(req, &mut client_id, &mut client_secret)?;
     let app = authenticate_oauth_client(
-        &diesel,
+        &pg_pool,
         client_id.as_deref(),
         client_secret.as_deref(),
         false,
@@ -385,7 +370,7 @@ pub async fn oauth_register(
     body: JsonBody<DynamicClientRegistrationRequest>,
 ) -> AppResult<Json<DynamicClientRegistrationResponse>> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
 
@@ -736,7 +721,7 @@ pub async fn logout(
 )]
 pub async fn get_account(depot: &mut Depot) -> Result<Json<UserResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
 
@@ -746,11 +731,7 @@ pub async fn get_account(depot: &mut Depot) -> Result<Json<UserResponse>, AppErr
         .map_err(|_| AppError::Authentication("Not authenticated".to_string()))?;
 
     let user_service = UserService::new(pool);
-    let pg_pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
-        .clone();
-    let auth_service = AuthService::new(user_service).with_pg_pool(pg_pool);
+    let auth_service = AuthService::new(user_service);
 
     let user = auth_service.get_account(&user_id).await?;
     Ok(Json(user))
@@ -812,7 +793,7 @@ fn oauth_client_credentials(
 }
 
 async fn authenticate_oauth_client(
-    pool: &DieselPool,
+    pool: &sqlx::PgPool,
     client_id: Option<&str>,
     secret: Option<&str>,
     confidential: bool,
@@ -835,7 +816,7 @@ async fn authenticate_oauth_client(
 }
 
 async fn token_belongs_to_client(
-    pool: &DieselPool,
+    pool: &sqlx::PgPool,
     value: &str,
     app: &crate::models::Application,
 ) -> AppResult<bool> {
@@ -864,7 +845,7 @@ pub async fn oauth_access_token(
     res: &mut Response,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
 
@@ -897,17 +878,12 @@ pub async fn oauth_access_token(
         }
     }
     if req.grant_type == crate::services::protocol_gap_service::DEVICE_GRANT {
-        let pg_pool = depot
-            .get_typed::<PgPool>()
-            .cloned()
-            .map_err(|_| AppError::Internal("Database unavailable".into()))?;
         let code = req
             .device_code
             .as_deref()
             .ok_or_else(|| AppError::Validation("device_code is required".into()))?;
         let value =
-            crate::services::protocol_gap_service::poll_device(&pg_pool, &pool, &application, code)
-                .await?;
+            crate::services::protocol_gap_service::poll_device(&pool, &application, code).await?;
         res.add_header("Cache-Control", "no-store", true).ok();
         res.add_header("Pragma", "no-cache", true).ok();
         if value.get("error").is_some() {
@@ -950,16 +926,11 @@ pub async fn oauth_access_token(
                 .password
                 .as_deref()
                 .ok_or_else(|| AppError::Validation("password is required".to_string()))?;
-            let pg_pool = depot
-                .get_typed::<PgPool>()
-                .map_err(|_| AppError::Internal("Authentication database unavailable".into()))?
-                .clone();
             let login_request: LoginRequest = serde_json::from_value(serde_json::json!({
                 "owner":application.organization,"username":username,"password":password,"clientId":application.client_id
             })).map_err(|e| AppError::Validation(e.to_string()))?;
             let login_result = AuthService::new(UserService::new(pool.clone()))
-                .with_pg_pool(pg_pool)
-                .login(&pool, login_request)
+                .login(login_request)
                 .await?;
             if login_result.mfa_required == Some(true)
                 || login_result.password_expired == Some(true)
@@ -1004,7 +975,7 @@ pub async fn oauth_refresh_token(
     request: &mut Request,
 ) -> Result<Json<OAuthTokenResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
 
@@ -1055,7 +1026,7 @@ pub async fn oauth_introspect(
     request: &mut Request,
 ) -> Result<Json<IntrospectResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
 
@@ -1098,7 +1069,7 @@ pub async fn oauth_revoke(
     request: &mut Request,
 ) -> Result<&'static str, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
 
@@ -1134,7 +1105,7 @@ pub async fn set_password(
     req: JsonBody<SetPasswordRequest>,
 ) -> Result<&'static str, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
 
@@ -1144,11 +1115,7 @@ pub async fn set_password(
         .map_err(|_| AppError::Authentication("Not authenticated".to_string()))?;
 
     let user_service = UserService::new(pool);
-    let pg_pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
-        .clone();
-    let auth_service = AuthService::new(user_service).with_pg_pool(pg_pool);
+    let auth_service = AuthService::new(user_service);
 
     let req = req.into_inner();
     auth_service
@@ -1171,7 +1138,7 @@ pub async fn check_user_password(
     req: JsonBody<CheckPasswordRequest>,
 ) -> Result<Json<CheckPasswordResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
 
@@ -1181,11 +1148,7 @@ pub async fn check_user_password(
         .map_err(|_| AppError::Authentication("Not authenticated".to_string()))?;
 
     let user_service = UserService::new(pool);
-    let pg_pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
-        .clone();
-    let auth_service = AuthService::new(user_service).with_pg_pool(pg_pool);
+    let auth_service = AuthService::new(user_service);
 
     let valid = auth_service
         .check_password(&user_id, &req.into_inner().password)
@@ -1269,27 +1232,6 @@ pub async fn sso_logout(depot: &mut Depot, req: &mut Request) -> Result<&'static
 // ---------------------------------------------------------------------------
 // Helper functions for OIDC RP-Initiated Logout and SSO notifications
 // ---------------------------------------------------------------------------
-
-/// Extract the user ID (sub claim) from an id_token_hint without validating expiry.
-///
-/// This is used during RP-initiated logout where the token may already be expired
-/// but still carries the subject identifier needed to locate the user's sessions.
-fn extract_user_from_token_hint(token: &str) -> Option<String> {
-    use jsonwebtoken::{Algorithm, DecodingKey, decode};
-
-    let config = AppConfig::get();
-    // Decode WITHOUT validating expiration (token may be expired)
-    let mut validation = jsonwebtoken::Validation::new(Algorithm::HS256);
-    validation.validate_exp = false;
-
-    decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(config.jwt.secret.as_bytes()),
-        &validation,
-    )
-    .ok()
-    .map(|data| data.claims.sub)
-}
 
 /// Send SSO logout notifications to all applications the user has sessions with.
 ///

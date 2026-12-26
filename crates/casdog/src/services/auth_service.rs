@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use crate::config::AppConfig;
-use crate::diesel_pool::DieselPool;
 use crate::error::{AppError, AppResult};
 use crate::models::UserResponse;
 use crate::services::mfa_service::MfaService;
@@ -312,7 +311,6 @@ pub struct CheckPasswordResponse {
 #[derive(Clone)]
 pub struct AuthService {
     user_service: UserService,
-    pg_pool: Option<PgPool>,
     jwt_secret: String,
     jwt_expiration_hours: i64,
     jwt_issuer: String,
@@ -323,24 +321,15 @@ impl AuthService {
         let config = AppConfig::get();
         Self {
             user_service,
-            pg_pool: None,
             jwt_secret: config.jwt.secret,
             jwt_expiration_hours: config.jwt.expiration_hours,
             jwt_issuer: config.jwt.issuer,
         }
     }
 
-    pub fn with_pg_pool(mut self, pool: PgPool) -> Self {
-        self.pg_pool = Some(pool);
-        self
-    }
-
     pub async fn signup(&self, req: SignupRequest) -> AppResult<LoginResponse> {
         let pool = self.user_service.pool();
-        let pg_pool = self
-            .pg_pool
-            .as_ref()
-            .ok_or_else(|| AppError::Internal("PgPool not available in AuthService".to_string()))?;
+        let pg_pool = self.user_service.pool();
 
         // 1. Get organization for password options
         let org = OrgService::new(pool.clone())
@@ -380,19 +369,6 @@ impl AuthService {
         )
         .await?;
 
-        // 4. Check invitation code if provided
-        if let Some(ref invitation_code) = req.invitation_code {
-            if !invitation_code.is_empty() {
-                CheckService::check_invitation_code(
-                    pg_pool,
-                    &req.owner,
-                    invitation_code,
-                    req.application.as_deref(),
-                )
-                .await?;
-            }
-        }
-
         // 5. Create the user
         let create_req = crate::models::CreateUserRequest {
             owner: req.owner.clone(),
@@ -424,7 +400,10 @@ impl AuthService {
             properties: None,
         };
 
-        let user = self.user_service.create(create_req).await?;
+        let user = self
+            .user_service
+            .create_with_invitation(create_req, req.invitation_code.as_deref())
+            .await?;
         let token = self.generate_token(&user)?;
 
         Ok(LoginResponse {
@@ -441,7 +420,8 @@ impl AuthService {
         })
     }
 
-    pub async fn login(&self, pool: &DieselPool, req: LoginRequest) -> AppResult<LoginResponse> {
+    pub async fn login(&self, req: LoginRequest) -> AppResult<LoginResponse> {
+        let pool = self.user_service.pool();
         if !matches!(
             req.login_type.as_deref(),
             None | Some("" | "password" | "login")
@@ -450,10 +430,7 @@ impl AuthService {
                 "Complete this first factor through the browser login endpoint".into(),
             ));
         }
-        let pg_pool = self
-            .pg_pool
-            .as_ref()
-            .ok_or_else(|| AppError::Internal("PgPool not available in AuthService".to_string()))?;
+        let pg_pool = self.user_service.pool();
 
         // 1. Get application (if client_id or application name provided)
         let application = if let Some(ref client_id) = req.client_id {
@@ -815,10 +792,7 @@ impl AuthService {
             .await?;
         CheckService::check_password_complexity(new_password, org.password_options.as_ref())?;
         let new_hash = UserService::hash_password(new_password)?;
-        let pg = self
-            .pg_pool
-            .as_ref()
-            .ok_or_else(|| AppError::Internal("Password change database unavailable".into()))?;
+        let pg = self.user_service.pool();
         let mut tx = pg.begin().await?;
         let changed = sqlx::query("UPDATE users SET password_hash=$1,password_type='argon2',password_salt=NULL,last_change_password_time=$2,need_update_password=false,updated_at=NOW() WHERE id=$3 AND password_hash=$4 AND NOT is_deleted AND NOT is_forbidden")
             .bind(new_hash).bind(Utc::now().to_rfc3339()).bind(user_id).bind(&user.password_hash).execute(&mut *tx).await?;

@@ -3,11 +3,7 @@ use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
-#[derive(
-    Debug, Clone, Serialize, Deserialize, FromRow, ToSchema, diesel::Queryable, diesel::Selectable,
-)]
-#[diesel(table_name = crate::schema::organizations)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
 pub struct Organization {
     pub id: String,
     pub owner: String,
@@ -69,9 +65,9 @@ pub struct Organization {
     pub mfa_remember_in_hours: i32,
 
     // Financial
-    pub org_balance: f64,
-    pub user_balance: f64,
-    pub balance_credit: f64,
+    pub org_balance: i64,
+    pub user_balance: i64,
+    pub balance_credit: i64,
     pub balance_currency: Option<String>,
 
     pub is_deleted: bool,
@@ -202,7 +198,7 @@ pub struct OrganizationResponse {
     pub nav_items: Option<serde_json::Value>,
     pub mfa_items: Option<serde_json::Value>,
     pub mfa_remember_in_hours: i32,
-    pub org_balance: f64,
+    pub org_balance: i64,
     pub balance_currency: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -229,7 +225,10 @@ impl From<Organization> for OrganizationResponse {
             password_type: o.password_type,
             password_options: o.password_options,
             password_expire_days: o.password_expire_days,
-            default_password: o.default_password.filter(|v| !v.is_empty()).map(|_| "***".into()),
+            default_password: o
+                .default_password
+                .filter(|v| !v.is_empty())
+                .map(|_| "***".into()),
             user_types: o.user_types,
             tags: o.tags,
             country_codes: o.country_codes,
@@ -257,7 +256,10 @@ impl From<Organization> for OrganizationResponse {
             record_retention_days: o.record_retention_days,
             kerberos_realm: o.kerberos_realm,
             kerberos_kdc_host: o.kerberos_kdc_host,
-            kerberos_keytab: o.kerberos_keytab.filter(|v| !v.is_empty()).map(|_| "***".into()),
+            kerberos_keytab: o
+                .kerberos_keytab
+                .filter(|v| !v.is_empty())
+                .map(|_| "***".into()),
             kerberos_service_name: o.kerberos_service_name,
         }
     }

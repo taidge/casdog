@@ -1,7 +1,6 @@
 //! Explicit development-only HTTP harness. No production endpoint override.
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     services::{InitService, PasswordService, wechat_flow::WeChatTestTransport},
 };
 use salvo::prelude::*;
@@ -67,11 +66,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     InitService::init_db(&pool).await?;
     let hash = PasswordService::hash_password(&fixture.admin_password, "argon2", None)?;
     sqlx::query("INSERT INTO users(id,owner,name,display_name,password_hash,password_type,is_admin) VALUES($1,'built-in',$2,'WeChat browser fixture administrator',$3,'argon2',true)").bind(&fixture.admin_id).bind(&fixture.admin_name).bind(hash).execute(&pool).await?;
-    let diesel = create_diesel_pool(&fixture.database).await?;
     let service = Service::new(casdog::routes::create_router()).hoop(
         salvo::affix_state::AffixList::new()
             .inject(pool)
-            .inject(diesel)
             .inject(transport),
     );
     let acceptor = TcpListener::new(format!("127.0.0.1:{port}")).bind().await;

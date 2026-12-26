@@ -1,4 +1,4 @@
-//! Explicit private-network exceptions for cloud-directory transports.
+//! Explicit private-network exceptions for directory and MySQL transports.
 //! No Syncer row lock: an executing snapshot holds that lock and must not block
 //! an administrator from revoking the independent network grant.
 use chrono::{DateTime, Utc};
@@ -26,12 +26,13 @@ pub struct SyncerNetworkApproval {
 
 pub fn configuration_stamp(s: &Syncer) -> String {
     let bytes = serde_json::to_vec(&serde_json::json!([
-        "casdog.cloud-directory.network.v1",
+        "casdog.syncer.network.v2",
         s.id,
         s.owner,
         s.organization,
         s.syncer_type,
         s.database_type,
+        s.ssl_mode,
         s.host,
         s.port,
         s.user,
@@ -83,8 +84,10 @@ pub async fn current_access(pool: &PgPool, snapshot: &Syncer) -> AppResult<bool>
 }
 
 async fn status(conn: &mut PgConnection, s: &Syncer) -> AppResult<SyncerNetworkApproval> {
-    let target_origins = if matches!(s.syncer_type.as_str(), "Azure AD" | "Google Workspace") {
+    let target_origins = if s.source()?.staged() {
         super::syncer_cloud::CloudSource::network_origins(s)?
+    } else if super::syncer_mysql::is_mysql(s) {
+        vec![mysql_origin(s)?]
     } else {
         Vec::new()
     };
@@ -107,6 +110,33 @@ async fn status(conn: &mut PgConnection, s: &Syncer) -> AppResult<SyncerNetworkA
     })
 }
 
+fn mysql_origin(s: &Syncer) -> AppResult<String> {
+    let host = s.host.trim();
+    if host != s.host
+        || host.is_empty()
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+        || host.contains(['/', '\\', '@', '?', '#'])
+        || !(1..=65535).contains(&s.port)
+    {
+        return Err(AppError::Validation("Invalid MySQL source address".into()));
+    }
+    let host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let origin = reqwest::Url::parse(&format!("mysql://{host}:{}", s.port))
+        .map_err(|_| AppError::Validation("Invalid MySQL source address".into()))?;
+    if origin.host_str().is_none()
+        || !origin.username().is_empty()
+        || origin.password().is_some()
+        || origin.port() != Some(s.port as u16)
+    {
+        return Err(AppError::Validation("Invalid MySQL source address".into()));
+    }
+    Ok(origin.as_str().trim_end_matches('/').to_string())
+}
+
 pub async fn get(pool: &PgPool, actor: &Principal, id: &str) -> AppResult<SyncerNetworkApproval> {
     let mut tx = pool.begin().await?;
     super::provider_network_service::administrator(&mut tx, actor).await?;
@@ -124,12 +154,17 @@ pub async fn approve(
     let mut tx = pool.begin().await?;
     super::provider_network_service::administrator(&mut tx, actor).await?;
     let s = current(&mut tx, id).await?;
-    if !matches!(s.syncer_type.as_str(), "Azure AD" | "Google Workspace") {
+    if !s.source()?.network_approval() {
         return Err(AppError::Validation(
-            "Private directory approval requires an Azure AD or Google Workspace source".into(),
+            "Private source approval requires Azure AD, Google Workspace or MySQL/MariaDB".into(),
         ));
     }
-    super::syncer_cloud::CloudSource::validate(&s)?;
+    if super::syncer_mysql::is_mysql(&s) {
+        mysql_origin(&s)?;
+        super::SyncerService::validate(&mut tx, &s).await?;
+    } else {
+        super::syncer_cloud::CloudSource::validate(&s)?;
+    }
     sqlx::query("INSERT INTO syncer_network_approvals(syncer_id,configuration_stamp,generation,approved_by) VALUES($1,$2,$3,$4) ON CONFLICT(syncer_id) DO UPDATE SET configuration_stamp=EXCLUDED.configuration_stamp,generation=EXCLUDED.generation,approved_by=EXCLUDED.approved_by,approved_at=clock_timestamp()")
         .bind(&s.id).bind(configuration_stamp(&s)).bind(uuid::Uuid::new_v4().to_string()).bind(&actor.id).execute(&mut *tx).await?;
     let result = status(&mut tx, &s).await?;

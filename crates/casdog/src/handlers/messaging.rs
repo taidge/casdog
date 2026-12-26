@@ -5,7 +5,6 @@ use salvo::prelude::*;
 use serde::Deserialize;
 use sqlx::{Pool, Postgres};
 
-use crate::diesel_pool::DieselPool;
 use crate::error::{AppError, AppResult};
 use crate::services::{AppService, ProviderDispatchService};
 
@@ -132,11 +131,11 @@ async fn ensure_service_auth(
             (client_id, client_secret)
         };
 
-    let diesel_pool = depot
-        .get_typed::<DieselPool>()
+    let app_pool = depot
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
-    let application = AppService::new(diesel_pool)
+    let application = AppService::new(app_pool)
         .get_by_client_id(&client_id)
         .await?;
     if client_secret.is_empty() || application.client_secret != client_secret {
@@ -226,15 +225,11 @@ pub async fn send_email(
     let app_identity = ensure_service_auth(depot, req).await?;
     let req = body.into_inner();
     let receivers = request_receivers(&req.to, &req.receivers);
-    let diesel_pool = depot
-        .get_typed::<DieselPool>()
-        .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
-        .clone();
     let pool = depot
         .get_typed::<Pool<Postgres>>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
-    let service = ProviderDispatchService::new(pool.clone()).with_diesel_pool(diesel_pool);
+    let service = ProviderDispatchService::new(pool.clone());
     let provider_ref = authorized_provider(
         depot,
         &pool,
@@ -284,15 +279,11 @@ pub async fn send_sms(
     let app_identity = ensure_service_auth(depot, req).await?;
     let req = body.into_inner();
     let receivers = request_receivers(&req.to, &req.receivers);
-    let diesel_pool = depot
-        .get_typed::<DieselPool>()
-        .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
-        .clone();
     let pool = depot
         .get_typed::<Pool<Postgres>>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
-    let service = ProviderDispatchService::new(pool.clone()).with_diesel_pool(diesel_pool);
+    let service = ProviderDispatchService::new(pool.clone());
     let provider_ref = authorized_provider(
         depot,
         &pool,
@@ -335,15 +326,11 @@ pub async fn send_notification(
     let app_identity = ensure_service_auth(depot, req).await?;
     let req = body.into_inner();
     let receivers = request_receivers(&req.to, &req.receivers);
-    let diesel_pool = depot
-        .get_typed::<DieselPool>()
-        .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
-        .clone();
     let pool = depot
         .get_typed::<Pool<Postgres>>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
-    let service = ProviderDispatchService::new(pool.clone()).with_diesel_pool(diesel_pool);
+    let service = ProviderDispatchService::new(pool.clone());
     let provider_ref = authorized_provider(
         depot,
         &pool,

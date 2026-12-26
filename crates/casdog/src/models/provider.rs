@@ -212,6 +212,8 @@ pub struct UpdateProviderRequest {
 }
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ProviderResponse {
+    #[serde(default)]
+    pub supports_network_approval: bool,
     pub id: String,
     pub owner: String,
     pub name: String,
@@ -261,9 +263,12 @@ pub struct ProviderResponse {
 
 impl From<Provider> for ProviderResponse {
     fn from(provider: Provider) -> Self {
-        let value = crate::services::provider_configuration_service::project(
+        let supports_network_approval =
+            crate::services::provider_network_service::eligible(&provider).is_ok();
+        let mut value = crate::services::provider_configuration_service::project(
             serde_json::to_value(provider).expect("Provider JSON"),
         );
+        value["supports_network_approval"] = serde_json::json!(supports_network_approval);
         serde_json::from_value(value).expect("Provider response uses the same typed fields")
     }
 }

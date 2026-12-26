@@ -67,13 +67,61 @@ pub fn pretty_json(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
+pub fn collection(value: Value) -> Result<(Vec<Value>, Option<u64>), String> {
+    if let Value::Array(items) = value {
+        return Ok((items, None));
+    }
+    let rows = value
+        .get("items")
+        .or_else(|| value.get("data"))
+        .and_then(Value::as_array)
+        .ok_or("Expected a list response")?;
+    let total = value
+        .get("total")
+        .map(|v| v.as_u64().ok_or("Invalid collection total"))
+        .transpose()?;
+    Ok((rows.clone(), total))
+}
+
 pub fn filter_matches(value: &Value, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
 
-    let flattened = value.to_string().to_lowercase();
-    flattened.contains(needle)
+    [
+        "id",
+        "owner",
+        "organization",
+        "name",
+        "display_name",
+        "type",
+        "category",
+        "email",
+        "subject",
+        "file_name",
+        "title",
+        "host",
+    ]
+    .iter()
+    .filter_map(|key| value[*key].as_str())
+    .any(|field| field.to_lowercase().contains(needle))
+}
+
+pub async fn delete(url: &str, token: Option<&str>) -> Result<(), String> {
+    let response = with_auth(Request::delete(url), token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = response.status();
+    if status == 204 {
+        return Ok(());
+    }
+    let text = response.text().await.map_err(|e| e.to_string())?;
+    if !(200..300).contains(&status) {
+        return Err(parse_error_message(status, &text));
+    }
+    validate_response(serde_json::from_str(&text).map_err(|_| "Invalid delete response")?)?;
+    Ok(())
 }
 
 pub async fn request_json(
@@ -87,10 +135,7 @@ pub async fn request_json(
             .send()
             .await
             .map_err(|err| err.to_string())?,
-        "DELETE" => with_auth(Request::delete(url), token)
-            .send()
-            .await
-            .map_err(|err| err.to_string())?,
+        "DELETE" => return delete(url, token).await.map(|_| Value::Null),
         "POST" => {
             let request = with_auth(Request::post(url), token)
                 .header("Content-Type", "application/json")
@@ -347,4 +392,23 @@ pub async fn download_resource(
     let _ =
         window.set_timeout_with_callback_and_timeout_and_arguments_0(cleanup.unchecked_ref(), 1000);
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+pub struct Page {
+    pub items: Vec<Value>,
+    pub next_cursor: Option<String>,
+}
+pub fn page(v: Value) -> Result<Page, String> {
+    let page: Page =
+        serde_json::from_value(v).map_err(|e| format!("Invalid resource page: {e}"))?;
+    if page.items.iter().any(|item| item_id(item).is_none())
+        || page
+            .next_cursor
+            .as_ref()
+            .is_some_and(|c| c.is_empty() || page.items.is_empty())
+    {
+        return Err("Malformed list page".into());
+    }
+    Ok(page)
 }

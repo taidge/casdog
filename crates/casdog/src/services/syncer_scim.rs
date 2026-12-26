@@ -147,6 +147,7 @@ impl ScimSource {
     pub async fn snapshot(s: &Syncer) -> AppResult<Vec<Map<String, Value>>> {
         Self::validate(s)?;
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()

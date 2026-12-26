@@ -22,7 +22,7 @@ async function main() {
   const origin = `http://127.0.0.1:${server.address().port}`;
   let browser, page;
   try {
-    browser = await chromium.launch({channel:process.env.PLAYWRIGHT_CHANNEL || 'msedge', headless:true});
+    browser = await chromium.launch({channel:process.env.PLAYWRIGHT_CHANNEL || (process.platform==='win32'?'msedge':undefined), headless:true});
     const context = await browser.newContext({viewport:{width:1440,height:1000}});
     page = await context.newPage();
     const errors = [], calls = [];
@@ -35,6 +35,8 @@ async function main() {
     };
     page.on('console',event=>{if(event.type()==='error'){if(expectedCartConflict&&event.text().includes('the server responded with a status of 409'))return;errors.push(event.text());console.error('Browser console',event.text());}});
     page.on('pageerror',error=>{errors.push(error.message);console.error('Browser runtime error',error.message);});
+    let holdSave=false;
+    const slowList=Promise.withResolvers(),slowSave=Promise.withResolvers();
     let users=[{id:'user-1',owner:'built-in',name:'alice',display_name:'Alice',is_admin:true,custom:{retained:'value'}}];
     const user={...users[0],email:'alice@example.test',phone:'+15555550123'};
     let delayProfile=false,releaseProfile;
@@ -46,15 +48,15 @@ async function main() {
     let integrations=[];
     let themeInstalled=false;
     let keys=[];
-    let siteSettings={dbMaxOpenConns:0,dbMaxIdleConns:0,dbConnMaxLifetime:0,recordRetentionDays:0};
+    let siteSettings={dbMaxOpenConns:0,dbIdleSeconds:0,dbConnMaxLifetime:0,recordRetentionDays:0};
     let receivers=[],receiverToken=0;
-    let storeOrders=[],storeSubscriptions=[],walletBalance=100;
+    let storeOrders=[],storeSubscriptions=[],walletBalance=10000;
     let cartRevision=0,cartItems=[],rejectCartQuote=false;
     const cart=()=>({revision:cartRevision,items:cartItems,total_amount_cents:cartItems.reduce((sum,item)=>sum+item.total_amount_cents,0),currency:'USD',valid:true});
     const storeCatalog={status:'ok',total:2,data:[
-      {id:'store-plan-product',name:'premium',display_name:'Fixture premium',plan_id:'store-plan',price:5,currency:'USD',quantity:-1},
-      {id:'store-recharge',name:'recharge',display_name:'Fixture recharge',is_recharge:true,recharge_options:[5,10],disable_custom_recharge:true,price:0,currency:'USD',quantity:-1},
-    ],plans:[{id:'store-plan',name:'premium',display_name:'Premium',price_per_month:5,price_per_year:50}],pricings:[{id:'store-pricing',name:'public',display_name:'Public',plans:'["store-plan"]'}],providers:[{id:'wallet',name:'wallet',display_name:'Wallet',type:'Balance'},{id:'gateway',name:'gateway',display_name:'Gateway',type:'Dummy'}]};
+      {id:'store-plan-product',name:'premium',display_name:'Fixture premium',plan_id:'store-plan',price:500,currency:'USD',quantity:-1},
+      {id:'store-recharge',name:'recharge',display_name:'Fixture recharge',is_recharge:true,recharge_options:[500,1000],disable_custom_recharge:true,price:0,currency:'USD',quantity:-1},
+    ],plans:[{id:'store-plan',name:'premium',display_name:'Premium',price_per_month:500,price_per_year:5000}],pricings:[{id:'store-pricing',name:'public',display_name:'Public',plans:'["store-plan"]'}],providers:[{id:'wallet',name:'wallet',display_name:'Wallet',type:'Balance'},{id:'gateway',name:'gateway',display_name:'Gateway',type:'Dummy'}]};
     const reply=(route,value)=>route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(value)});
     await context.route('**/api/**',async route=>{
       const req=route.request(), url=new URL(req.url()), endpoint=url.pathname;
@@ -86,22 +88,22 @@ async function main() {
       if(endpoint==='/api/store/cart'&&req.method()==='GET')return reply(route,{status:'ok',data:cart()});
       if(endpoint==='/api/store/cart'&&req.method()==='PUT'){
         assert.equal(body.revision,cartRevision);
-        cartItems=body.items.map((item,index)=>{const product=storeCatalog.data.find(product=>product.id===item.productId),price=product.is_recharge?item.customPrice:5;return {id:`cart-${index}`,product_id:product.id,name:product.name,display_name:product.display_name,quantity:item.quantity,pricing_name:item.pricingName,plan_name:item.planName,period:item.period,custom_price:product.is_recharge?item.customPrice:null,unit_amount_cents:price*100,total_amount_cents:price*100*item.quantity,currency:'USD',valid:true};});
+        cartItems=body.items.map((item,index)=>{const product=storeCatalog.data.find(product=>product.id===item.productId),price=product.is_recharge?item.customPrice:500;return {id:`cart-${index}`,product_id:product.id,name:product.name,display_name:product.display_name,quantity:item.quantity,pricing_name:item.pricingName,plan_name:item.planName,period:item.period,custom_price:product.is_recharge?item.customPrice:null,unit_amount_cents:price,total_amount_cents:price*item.quantity,currency:'USD',valid:true};});
         cartRevision++;return reply(route,{status:'ok',data:cart()});
       }
       if(endpoint==='/api/store/cart/checkout'){
         assert.equal(body.revision,cartRevision);assert.equal(body.expectedTotalCents,cart().total_amount_cents);
         if(rejectCartQuote){rejectCartQuote=false;return route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({status:'error',msg:'Cart quote changed. Refresh and review current prices.'})});}
-        const order={id:'cart-order',name:'cart-purchase',display_name:'Cart purchase',state:'Created',price:cart().total_amount_cents/100,currency:'USD'};
+        const order={id:'cart-order',name:'cart-purchase',display_name:'Cart purchase',state:'Created',price:cart().total_amount_cents,currency:'USD'};
         storeOrders.unshift(order);cartItems=[];cartRevision++;return reply(route,{status:'ok',data:{order,cart_revision:cartRevision}});
       }
       if(endpoint==='/api/pay-order'){storeOrders.find(order=>order.id===url.searchParams.get('id')).state='Paid';return reply(route,{status:'ok',autoPaid:true});}
       if(endpoint==='/api/store/purchases')return reply(route,{status:'ok',data:storeOrders,subscriptions:storeSubscriptions,wallet:{balance:walletBalance,currency:'USD'},total:storeOrders.length});
       if(endpoint==='/api/buy-product'){
         const recharge=url.searchParams.get('id')==='store-recharge';
-        const order={id:`store-order-${storeOrders.length}`,name:`purchase-${storeOrders.length}`,display_name:recharge?'Wallet recharge':'Premium plan',state:recharge?'Created':'Paid',price:recharge?Number(url.searchParams.get('customPrice')):5,currency:'USD',kind:recharge?'recharge':'plan',pay_url:'https://dummy-payment.example.com/checkout'};
+        const order={id:`store-order-${storeOrders.length}`,name:`purchase-${storeOrders.length}`,display_name:recharge?'Wallet recharge':'Premium plan',state:recharge?'Created':'Paid',price:recharge?Number(url.searchParams.get('customPrice')):500,currency:'USD',kind:recharge?'recharge':'plan',pay_url:'https://dummy-payment.example.com/checkout'};
         storeOrders.unshift(order);
-        if(!recharge){walletBalance-=5;storeSubscriptions.push({id:'subscription-1',plan:'Premium',state:'active',start_date:'2026-11-12',end_date:'2026-12-12',auto_renew:true,renewal:{enabled:false},renewal_quote:{amount:5,currency:'USD'}});}
+        if(!recharge){walletBalance-=500;storeSubscriptions.push({id:'subscription-1',plan:'Premium',state:'active',start_date:'2026-11-12',end_date:'2026-12-12',auto_renew:true,renewal:{enabled:false},renewal_quote:{amount:500,currency:'USD'}});}
         return reply(route,{status:'ok',order,data:{id:'payment-1'},autoPaid:!recharge});
       }
       if(endpoint==='/api/reconcile-order'){const order=storeOrders.find(order=>order.id===url.searchParams.get('id'));if(order.state!=='Paid'){order.state='Paid';walletBalance+=order.price;}return reply(route,{status:'ok',order});}
@@ -151,10 +153,16 @@ async function main() {
         if(endpoint==='/api/get-account'&&delayProfile){delayProfile=false;await profileGate;}
         return reply(route,user);
       }
-      if(endpoint==='/api/users'&&req.method()==='GET')return reply(route,users);
-      if(endpoint==='/api/users'&&req.method()==='POST'){users.push({...body,id:'user-new'});return reply(route,body);}
-      if(endpoint.startsWith('/api/users/')&&req.method()==='PUT'){users=users.map(v=>v.id==='user-1'?{...v,...body}:v);return reply(route,body);}
-      if(endpoint.startsWith('/api/users/')&&req.method()==='DELETE'){users=users.filter(v=>v.id!==endpoint.split('/').pop());return reply(route,{status:'ok'});}
+      if(endpoint==='/api/users'&&req.method()==='GET'){
+        const query=url.searchParams.get('q');
+        if(query==='slow'){await slowList.promise;return reply(route,{items:[{id:'stale',display_name:'Outdated'}],next_cursor:null});}
+        if(query==='latest')return reply(route,{items:[...users,{id:'user-b',display_name:'Beatrice',name:'bea'}],next_cursor:null});
+        return reply(route,{items:users,next_cursor:null});
+      }
+      if(endpoint==='/api/syncers'&&req.method()==='GET')return reply(route,{items:[],next_cursor:null});
+      if(endpoint==='/api/users'&&req.method()==='POST'){users.push({...body,id:'user-new'});return reply(route,users.at(-1));}
+      if(endpoint.startsWith('/api/users/')&&req.method()==='PUT'){if(holdSave){await slowSave.promise;return reply(route,{...users[0],display_name:'Stale edit'});}users=users.map(v=>v.id===endpoint.split('/').pop()?{...v,...body}:v);return reply(route,users.find(v=>v.id===endpoint.split('/').pop()));}
+      if(endpoint.startsWith('/api/users/')&&req.method()==='DELETE'){users=users.filter(v=>v.id!==endpoint.split('/').pop());return route.fulfill({status:204});}
       if(endpoint==='/api/mfa/setup')return reply(route,{secret:'JBSWY3DPEHPK3PXP',qr_url:'otpauth://totp/Casdog:alice?secret=JBSWY3DPEHPK3PXP&issuer=Casdog'});
       if(endpoint==='/api/mfa/verify')return reply(route,body.code==='123456'?{success:true,recovery_codes:['one-use-code']}:{success:false});
       if(endpoint==='/api/mfa/delete')return reply(route,{status:'ok'});
@@ -168,6 +176,11 @@ async function main() {
       if(endpoint.startsWith('/api/webauthn/credentials'))return reply(route,[]);
       if(endpoint==='/api/send-verification-code'||endpoint==='/api/reset-email-or-phone')return reply(route,{status:'ok'});
       if(endpoint==='/api/signup')return reply(route,{status:'ok'});
+      if(['POST','PUT'].includes(req.method())&&body){
+        const saved={...body,id:req.method()==='POST'?'fixture-id':endpoint.split('/').pop()};
+        if(saved.password)saved.password='***';
+        return reply(route,saved);
+      }
       return reply(route,{status:'ok',data:[]});
     });
     await page.goto(origin);
@@ -312,7 +325,7 @@ async function main() {
     await page.getByRole('combobox',{name:'Billing period',exact:true}).selectOption('monthly');
     await page.getByRole('button',{name:'Confirm purchase',exact:true}).click();
     await page.getByText('Purchase paid. Your balance and subscriptions have been refreshed.',{exact:true}).waitFor();
-    await page.getByText('Wallet balance: 95 USD',{exact:true}).waitFor();
+    await page.getByText('Wallet balance: 95.00 USD',{exact:true}).waitFor();
     assert.equal(calls.filter(call=>call.endpoint==='/api/buy-product').at(-1).query.planName,'store-plan');
     assert.equal(calls.filter(call=>call.endpoint==='/api/buy-product').at(-1).query.period,'monthly');
     assert.equal(await page.getByRole('button',{name:'Disable renewal',exact:true}).count(),0);
@@ -330,12 +343,12 @@ async function main() {
     await page.getByRole('button',{name:'Select Fixture recharge',exact:true}).click();
     assert.equal(await page.getByRole('textbox',{name:'Recharge amount',exact:true}).count(),0);
     assert.equal(await page.getByRole('combobox',{name:'Payment provider',exact:true}).locator('option[value="wallet"]').count(),0);
-    await page.getByRole('combobox',{name:'Recharge option',exact:true}).selectOption('10');
+    await page.getByRole('combobox',{name:'Recharge option',exact:true}).selectOption('1000');
     await page.getByRole('button',{name:'Confirm purchase',exact:true}).click();
     await page.getByText('Purchase created. Continue payment or refresh its status in Your purchases.',{exact:true}).waitFor();
-    assert.equal(calls.filter(call=>call.endpoint==='/api/buy-product').at(-1).query.customPrice,'10');
+    assert.equal(calls.filter(call=>call.endpoint==='/api/buy-product').at(-1).query.customPrice,'1000');
     await page.getByRole('button',{name:'Refresh payment store-order-1',exact:true}).click();
-    await page.getByText('Wallet balance: 105 USD',{exact:true}).waitFor();
+    await page.getByText('Wallet balance: 105.00 USD',{exact:true}).waitFor();
     await page.setViewportSize({width:390,height:844});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
     await page.screenshot({path:path.join(artifacts,'store-mobile.png'),fullPage:true});
@@ -351,7 +364,7 @@ async function main() {
     await page.getByText('Cart total: 15.00 USD',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Store',exact:true}).click();
     await page.getByRole('button',{name:'Select Fixture recharge',exact:true}).click();
-    await page.getByRole('combobox',{name:'Recharge option',exact:true}).selectOption('10');
+    await page.getByRole('combobox',{name:'Recharge option',exact:true}).selectOption('1000');
     await page.getByRole('button',{name:'Add to cart',exact:true}).click();
     await page.getByText('Added to your cart. Open Shopping cart to review and place one order.',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Shopping cart',exact:true}).click();
@@ -437,7 +450,10 @@ async function main() {
     await fill(page.getByLabel('Password',{exact:true}),'fixture-scim-token');
     await page.getByRole('button',{name:'Save resource',exact:true}).click();
     await page.getByText('Resource saved.',{exact:true}).waitFor();
-    const scimWrite=calls.filter(call=>call.endpoint==='/api/syncers'&&call.method==='POST').at(-1).body;
+    assert.equal(calls.filter(c=>c.method==='POST'&&c.endpoint==='/api/syncers').length,1);
+    assert.equal(calls.filter(c=>c.method==='PUT'&&c.endpoint==='/api/syncers/fixture-id').length,1);
+    assert.notEqual(await page.getByLabel('Password',{exact:true}).inputValue(),'fixture-scim-token');
+    const scimWrite=calls.filter(call=>call.endpoint==='/api/syncers/fixture-id'&&call.method==='PUT').at(-1).body;
     assert.equal(scimWrite.type,'SCIM');assert.equal(scimWrite.user,'');assert.equal(scimWrite.password,'fixture-scim-token');
     assert.deepEqual(scimWrite.table_columns,[]);assert.equal(scimWrite.is_read_only,true);
     await page.getByRole('combobox',{name:'Type',exact:true}).selectOption({label:'Azure AD'});
@@ -446,14 +462,14 @@ async function main() {
     await fill(page.getByLabel('Azure client secret',{exact:true}),'azure-secret');
     await fill(page.getByRole('textbox',{name:'Cloud transport options (JSON)',exact:true}),'{"api_base":"https://graph.microsoft.com/v1.0"}');
     await page.getByRole('button',{name:'Save resource',exact:true}).click();await page.getByText('Resource saved.',{exact:true}).waitFor();
-    const azureWrite=calls.filter(c=>c.endpoint==='/api/syncers'&&c.method==='POST').at(-1).body;
+    const azureWrite=calls.filter(c=>c.endpoint==='/api/syncers/fixture-id'&&c.method==='PUT').at(-1).body;
     assert.equal(azureWrite.type,'Azure AD');assert.equal(azureWrite.user,'azure-client');assert.equal(azureWrite.password,'azure-secret');assert.equal(azureWrite.is_read_only,true);assert.equal(azureWrite.ssl_mode,null);assert.equal(azureWrite.table,null);assert.deepEqual(azureWrite.table_columns,[]);
     await page.getByRole('combobox',{name:'Type',exact:true}).selectOption({label:'Google Workspace'});
     await fill(page.getByRole('textbox',{name:'Delegated administrator email',exact:true}),'admin@workspace.test');
     await fill(page.getByRole('textbox',{name:'Service account email',exact:true}),'service@workspace.test');
     await fill(page.getByLabel('Service account JSON',{exact:true}),'{"type":"service_account","private_key":"fixture-key"}');
     await page.getByRole('button',{name:'Save resource',exact:true}).click();await page.getByText('Resource saved.',{exact:true}).waitFor();
-    const googleWrite=calls.filter(c=>c.endpoint==='/api/syncers'&&c.method==='POST').at(-1).body;
+    const googleWrite=calls.filter(c=>c.endpoint==='/api/syncers/fixture-id'&&c.method==='PUT').at(-1).body;
     assert.equal(googleWrite.type,'Google Workspace');assert.equal(googleWrite.host,'admin@workspace.test');assert.equal(googleWrite.user,'service@workspace.test');assert.equal(googleWrite.is_read_only,true);
     await page.getByRole('button',{name:'Restore users and MFA',exact:true}).first().click();
     await page.getByRole('heading',{name:'Restore users and MFA',exact:true}).waitFor();
@@ -488,6 +504,24 @@ async function main() {
     await page.getByText('Restore rejected. No accounts were created; review the errors below.',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Clear backup',exact:true}).click();await page.getByText('No backup ready.',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Users',exact:true}).click();
+    const search=page.getByRole('textbox',{name:'Filter resources',exact:true});
+    const started=page.waitForRequest(r=>r.url().includes('q=slow'));
+    await fill(search,'slow');await started;
+    await fill(search,'latest');
+    await page.getByRole('button',{name:'Beatrice',exact:true}).waitFor();
+    const ended=page.waitForResponse(r=>r.url().includes('q=slow'));
+    slowList.resolve();await ended;
+    await page.getByRole('button',{name:'Alice',exact:true}).click();
+    holdSave=true;
+    const pendingSave=page.waitForRequest(r=>r.url().endsWith('/api/users/user-1')&&r.method()==='PUT');
+    await page.getByRole('button',{name:'Save resource',exact:true}).click();await pendingSave;
+    await page.getByRole('button',{name:'Beatrice',exact:true}).click();
+    slowSave.resolve();
+    await page.waitForFunction(()=>!document.querySelector('button[disabled][aria-label="Save resource"]'));
+    await page.waitForFunction(()=>document.querySelector('[aria-label="Display name"]').value==='Beatrice');
+    assert.equal(await page.getByText('Outdated',{exact:true}).count(),0);
+    holdSave=false;
+    await fill(search,'');
     await page.getByRole('button',{name:'Alice',exact:true}).click();
     const display=page.getByRole('textbox',{name:'Display name',exact:true});
     await display.fill('Alice');
@@ -497,6 +531,7 @@ async function main() {
     await page.getByText('Resource saved.',{exact:true}).waitFor();
     assert.equal(calls.filter(c=>c.endpoint==='/api/users/user-1'&&c.method==='PUT').at(-1).body.display_name,'Alice changed');
     assert.equal(calls.filter(c=>c.endpoint==='/api/users/user-1'&&c.method==='PUT').at(-1).body.custom.retained,'value');
+    assert.equal(calls.filter(c=>c.endpoint==='/api/users/user-1'&&c.method==='PUT').at(-1).body.is_admin,undefined);
     await page.getByRole('button',{name:'New resource',exact:true}).click();
     await page.waitForFunction(()=>document.querySelector('[aria-label="Owner"]').value==='admin');
     await fill(page.getByRole('textbox',{name:'Username',exact:true}),'bob');
@@ -540,12 +575,12 @@ async function main() {
     await page.getByRole('combobox',{name:'Type',exact:true}).selectOption({label:'Okta'});
     await fill(page.getByRole('textbox',{name:'Okta issuer base',exact:true}),'https://example.okta.com/oauth2/default');
     await page.getByRole('button',{name:'Save resource',exact:true}).click();await page.getByText('Resource saved.',{exact:true}).waitFor();
-    assert.equal(calls.filter(c=>c.endpoint==='/api/providers'&&c.method==='POST').at(-1).body.domain,'https://example.okta.com/oauth2/default');
+    assert.equal(calls.filter(c=>c.endpoint==='/api/providers/fixture-id'&&c.method==='PUT').at(-1).body.domain,'https://example.okta.com/oauth2/default');
     await page.getByRole('combobox',{name:'Type',exact:true}).selectOption({label:'OIDC'});
     await fill(page.getByRole('textbox',{name:'OIDC issuer base',exact:true}),'https://identity.example/issuer');
     await fill(page.getByRole('textbox',{name:'OAuth authorization URL',exact:true}),'');await fill(page.getByRole('textbox',{name:'OAuth token URL',exact:true}),'');await fill(page.getByRole('textbox',{name:'OAuth user info URL',exact:true}),'');
     await page.getByRole('button',{name:'Save resource',exact:true}).click();await page.getByText('Resource saved.',{exact:true}).waitFor();
-    const oidcWrite=calls.filter(c=>c.endpoint==='/api/providers'&&c.method==='POST').at(-1).body;assert.equal(oidcWrite.type,'OIDC');assert.equal(oidcWrite.domain,'https://identity.example/issuer');assert.equal(oidcWrite.custom_auth_url,'');
+    const oidcWrite=calls.filter(c=>c.endpoint==='/api/providers/fixture-id'&&c.method==='PUT').at(-1).body;assert.equal(oidcWrite.type,'OIDC');assert.equal(oidcWrite.domain,'https://identity.example/issuer');assert.equal(oidcWrite.custom_auth_url,'');
     await page.getByRole('combobox',{name:'Category',exact:true}).selectOption({label:'Email'});
     await page.getByRole('combobox',{name:'Type',exact:true}).selectOption({label:'SMTP'});
     await fill(page.getByRole('textbox',{name:'From address',exact:true}),'sender@example.test');
@@ -553,13 +588,13 @@ async function main() {
     await page.getByRole('checkbox',{name:'Allow plaintext SMTP',exact:true}).check();
     assert.equal(await page.getByRole('textbox',{name:'OAuth authorization URL',exact:true}).isVisible(),false);
     await page.getByRole('button',{name:'Save resource',exact:true}).click();await page.getByText('Resource saved.',{exact:true}).waitFor();
-    const emailWrite=calls.filter(c=>c.endpoint==='/api/providers'&&c.method==='POST').at(-1).body;
+    const emailWrite=calls.filter(c=>c.endpoint==='/api/providers/fixture-id'&&c.method==='PUT').at(-1).body;
     assert.equal(emailWrite.client_id2,'sender@example.test');assert.equal(emailWrite.client_secret2,'Browser Sender');assert.equal(emailWrite.disable_ssl,true);
     await page.getByRole('combobox',{name:'SMTP SSL mode',exact:true}).selectOption({label:'Enable (require implicit TLS on this port)'});
     await page.getByRole('checkbox',{name:'Allow plaintext SMTP',exact:true}).waitFor({state:'hidden'});
     assert.equal(await page.getByRole('checkbox',{name:'Allow plaintext SMTP',exact:true}).isVisible(),false);
     await page.getByRole('button',{name:'Save resource',exact:true}).click();await page.getByText('Resource saved.',{exact:true}).waitFor();
-    assert.equal(calls.filter(c=>c.endpoint==='/api/providers'&&c.method==='POST').at(-1).body.ssl_mode,'Enable');
+    assert.equal(calls.filter(c=>c.endpoint==='/api/providers/fixture-id'&&c.method==='PUT').at(-1).body.ssl_mode,'Enable');
 
 
     await page.getByRole('button',{name:'Pricings',exact:true}).click();

@@ -11,7 +11,7 @@ pub struct PayRequest {
     pub product_name: String,
     pub product_display_name: String,
     pub provider_name: String,
-    pub price: f64,
+    pub price: i64,
     pub currency: String,
     pub quantity: i32,
     pub return_url: String,
@@ -33,7 +33,7 @@ pub struct NotifyResult {
     pub order_id: String,
     pub payment_status: String, // "Paid", "Failed", "Pending"
     pub payment_name: String,
-    pub amount: Option<f64>,
+    pub amount: Option<i64>,
     pub currency: Option<String>,
     pub invoice_url: Option<String>,
     pub raw_state: Option<String>,

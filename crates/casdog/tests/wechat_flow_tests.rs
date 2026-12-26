@@ -1,7 +1,6 @@
 //! Official WeChat protocol on a loopback HTTP fixture, real shared PG/browser paths.
 use casdog::{
     config::AppConfig,
-    diesel_pool::{DieselPool, create_diesel_pool},
     services::{
         AuthService, UserService,
         mfa_service::MfaService,
@@ -213,10 +212,13 @@ async fn actual_token_and_profile_protocol_matches_ids_and_does_not_leak_remote_
     for variant in [WeChatVariant::Desktop, WeChatVariant::Micromessenger] {
         let adapter = wire.adapter(variant);
         let token = adapter
-            .exchange_code("code +&中文", "https://ignored.test")
+            .exchange_code_token("code +&中文", "https://ignored.test", &Default::default())
             .await
             .unwrap();
-        let info = adapter.get_user_info(&token).await.unwrap();
+        let info = adapter
+            .get_user_info_verified(&token, &Default::default(), None)
+            .await
+            .unwrap();
         assert_eq!(info.id, "shared-union");
         assert_eq!(info.email, None);
         assert_eq!(info.display_name, "微信昵称");
@@ -252,17 +254,26 @@ async fn actual_token_and_profile_protocol_matches_ids_and_does_not_leak_remote_
     let adapter = wire.adapter(WeChatVariant::Micromessenger);
     for mode in [1, 2, 8] {
         wire.mode.store(0, Ordering::SeqCst);
-        let token = adapter.exchange_code("code", "").await.unwrap();
+        let token = adapter
+            .exchange_code_token("code", "", &Default::default())
+            .await
+            .unwrap();
         wire.mode.store(mode, Ordering::SeqCst);
-        assert!(adapter.get_user_info(&token).await.is_err());
+        assert!(
+            adapter
+                .get_user_info_verified(&token, &Default::default(), None)
+                .await
+                .is_err()
+        );
     }
     for mode in [3, 4, 5, 7] {
         wire.mode.store(mode, Ordering::SeqCst);
         let before = wire.count();
         let error = adapter
-            .exchange_code("code", "")
+            .exchange_code_token("code", "", &Default::default())
             .await
-            .unwrap_err()
+            .err()
+            .expect("exchange should fail")
             .to_string();
         assert!(!error.contains("secret"));
         assert!(!error.contains("fixture-access"));
@@ -270,15 +281,34 @@ async fn actual_token_and_profile_protocol_matches_ids_and_does_not_leak_remote_
     }
     wire.mode.store(6, Ordering::SeqCst);
     let desktop = wire.adapter(WeChatVariant::Desktop);
-    let token = desktop.exchange_code("code", "").await.unwrap();
+    let token = desktop
+        .exchange_code_token("code", "", &Default::default())
+        .await
+        .unwrap();
     assert_eq!(
-        desktop.get_user_info(&token).await.unwrap().id,
+        desktop
+            .get_user_info_verified(&token, &Default::default(), None)
+            .await
+            .unwrap()
+            .id,
         "shared-openid"
     );
-    assert!(adapter.get_user_info(&token).await.is_err());
-    let mobile = adapter.exchange_code("code", "").await.unwrap();
+    assert!(
+        adapter
+            .get_user_info_verified(&token, &Default::default(), None)
+            .await
+            .is_err()
+    );
+    let mobile = adapter
+        .exchange_code_token("code", "", &Default::default())
+        .await
+        .unwrap();
     assert_eq!(
-        adapter.get_user_info(&mobile).await.unwrap().id,
+        adapter
+            .get_user_info_verified(&mobile, &Default::default(), None)
+            .await
+            .unwrap()
+            .id,
         "openid:mobile-app:shared-openid"
     );
 }
@@ -286,7 +316,6 @@ async fn actual_token_and_profile_protocol_matches_ids_and_does_not_leak_remote_
 struct Fixture {
     pool: PgPool,
     other_pool: PgPool,
-    diesel: DieselPool,
     first: Service,
     other: Service,
     owner: String,
@@ -311,14 +340,12 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
         let wire = Wire::new().await;
         let transport = Arc::new(WeChatTestTransport::new(&wire.origin).unwrap());
         let build = |pool: PgPool| {
             Service::new(casdog::routes::create_router()).hoop(
                 salvo::affix_state::AffixList::new()
                     .inject(pool)
-                    .inject(diesel.clone())
                     .inject(transport.clone()),
             )
         };
@@ -353,7 +380,6 @@ impl Fixture {
         Self {
             pool,
             other_pool,
-            diesel,
             first,
             other,
             owner,
@@ -423,7 +449,7 @@ impl Fixture {
             .await
     }
     async fn token(&self, id: &str) -> String {
-        let users = UserService::new(self.diesel.clone());
+        let users = UserService::new(self.pool.clone());
         AuthService::new(users.clone())
             .generate_token(&users.get_by_id(id).await.unwrap())
             .unwrap()

@@ -1,4 +1,3 @@
-use crate::diesel_pool::DieselPool;
 use crate::models::{Application, User};
 use crate::services::ProviderDispatchService;
 use rand::Rng;
@@ -206,11 +205,7 @@ pub async fn send_verification_code(
             "Wait before requesting another verification code".into(),
         ));
     }
-    let diesel = depot
-        .get_typed::<DieselPool>()
-        .cloned()
-        .map_err(|_| AppError::Internal("Database pool unavailable".into()))?;
-    let dispatch = ProviderDispatchService::new(pool.clone()).with_diesel_pool(diesel);
+    let dispatch = ProviderDispatchService::new(pool.clone());
     let resolved = dispatch
         .resolve_provider(
             if payload.verification_type == "email" {

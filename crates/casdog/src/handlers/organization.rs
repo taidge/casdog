@@ -1,4 +1,3 @@
-use crate::diesel_pool::DieselPool;
 use salvo::oapi::endpoint;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
@@ -28,7 +27,7 @@ pub async fn list_organizations(
     req: &mut Request,
 ) -> Result<Json<OrganizationListResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let org_service = OrgService::new(pool);
@@ -69,7 +68,7 @@ pub async fn create_organization(
     req: JsonBody<CreateOrganizationRequest>,
 ) -> Result<Json<OrganizationResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let org_service = OrgService::new(pool);
@@ -94,7 +93,7 @@ pub async fn get_organization(
     id: PathParam<String>,
 ) -> Result<Json<OrganizationResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let org_service = OrgService::new(pool);
@@ -121,7 +120,7 @@ pub async fn update_organization(
     req: JsonBody<UpdateOrganizationRequest>,
 ) -> Result<Json<OrganizationResponse>, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let org_service = OrgService::new(pool);
@@ -139,20 +138,20 @@ pub async fn update_organization(
         ("id" = String, Path, description = "Organization ID")
     ),
     responses(
-        (status_code = 200, description = "Organization deleted"),
+        (status_code = 204, description = "Organization deleted"),
         (status_code = 404, description = "Organization not found")
     )
 )]
 pub async fn delete_organization(
     depot: &mut Depot,
     id: PathParam<String>,
-) -> Result<&'static str, AppError> {
+) -> Result<StatusCode, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let org_service = OrgService::new(pool);
 
     org_service.delete(&id.into_inner()).await?;
-    Ok("Organization deleted")
+    Ok(StatusCode::NO_CONTENT)
 }

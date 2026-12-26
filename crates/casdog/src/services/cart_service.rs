@@ -31,7 +31,7 @@ pub struct CartItemInput {
         alias = "custom_price",
         alias = "price"
     )]
-    pub custom_price: Option<f64>,
+    pub custom_price: Option<i64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,22 +65,16 @@ struct StoredItem {
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub(crate) struct OrderLine {
     pub id: String,
-    pub order_id: String,
     pub product_id: String,
     pub product_name: String,
     pub display_name: String,
     pub kind: String,
     pub user_id: String,
     pub quantity: i32,
-    pub unit_amount_cents: i64,
     pub amount_cents: i64,
     pub currency: String,
     pub plan_id: Option<String>,
     pub pricing_id: Option<String>,
-    pub period: Option<String>,
-    pub role_id: Option<String>,
-    pub subscription_id: Option<String>,
-    pub fulfilled_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 struct Quote {
     product: Product,
@@ -179,7 +173,10 @@ impl CartService {
         if value["owner"].as_str() != Some(owner) {
             return Err(denied());
         }
-        if value["is_deleted"] == true || value["is_enabled"] != true {
+        if value["is_deleted"] == true {
+            return Err(AppError::NotFound("Deleted catalog item".into()));
+        }
+        if value["is_enabled"] != true {
             return Err(invalid("Cart plan, pricing or role is disabled"));
         }
         Ok(value)
@@ -193,12 +190,13 @@ impl CartService {
         if !(1..=1000).contains(&input.quantity) {
             return Err(invalid("Cart quantity must be between 1 and 1000"));
         }
-        if product.is_deleted
-            || !matches!(
-                product.state.to_ascii_lowercase().as_str(),
-                "active" | "published" | "on sale"
-            )
-        {
+        if product.is_deleted {
+            return Err(AppError::NotFound("Deleted product".into()));
+        }
+        if !matches!(
+            product.state.to_ascii_lowercase().as_str(),
+            "active" | "published" | "on sale"
+        ) {
             return Err(invalid("Cart product is unavailable"));
         }
         if !product.is_recharge && product.quantity >= 0 && product.quantity < input.quantity {
@@ -224,7 +222,7 @@ impl CartService {
         if let Some(plan_ref) = input.plan_name.as_deref().filter(|v| !v.is_empty()) {
             if input.quantity > 120
                 || quote.product.is_recharge
-                || input.custom_price.is_some_and(|v| v != 0.0)
+                || input.custom_price.is_some_and(|v| v != 0)
             {
                 return Err(invalid("Invalid plan cart quantity or recharge amount"));
             }
@@ -299,7 +297,7 @@ impl CartService {
                 .ok_or_else(|| invalid("Recharge cart item requires customPrice"))?;
             quote.unit = ProductService::validate_price(amount, true)?;
             if quote.product.disable_custom_recharge {
-                let options: Vec<f64> =
+                let options: Vec<i64> =
                     serde_json::from_value(quote.product.recharge_options.clone())
                         .map_err(|_| invalid("Invalid recharge options"))?;
                 let mut found = false;
@@ -316,10 +314,11 @@ impl CartService {
             quote.kind = "recharge".into();
         } else if quote.product.plan_id.is_some()
             || input.pricing_name.as_deref().is_some_and(|s| !s.is_empty())
-            || input.custom_price.is_some_and(|v| v != 0.0)
+            || input.custom_price.is_some_and(|v| v != 0)
         {
             return Err(invalid("Cart item has incompatible plan or custom price"));
         }
+        super::money::check(&quote.currency, quote.unit)?;
         quote.total = total(quote.unit, input.quantity)?;
         Ok(quote)
     }
@@ -348,7 +347,7 @@ impl CartService {
             pricing_name: item.pricing_id.clone(),
             plan_name: item.plan_id.clone(),
             period: item.period.clone(),
-            custom_price: item.custom_amount_cents.map(|c| c as f64 / 100.0),
+            custom_price: item.custom_amount_cents,
         }
     }
     pub async fn get(pool: &PgPool, p: &Principal) -> AppResult<Value> {
@@ -389,11 +388,11 @@ impl CartService {
                         .checked_add(q.total)
                         .filter(|v| *v <= 900_000_000_000_000)
                         .ok_or_else(|| invalid("Cart total is out of range"))?;
-                    response.push(json!({"id":item.id,"product_id":q.product.id,"name":q.product.name,"display_name":q.product.display_name,"image":q.product.image,"quantity":item.quantity,"pricing_name":q.pricing.as_ref().map(|p|&p.name),"plan_name":q.plan.as_ref().map(|p|&p.name),"period":q.period,"custom_price":item.custom_amount_cents.map(|c|c as f64/100.0),"unit_amount_cents":q.unit,"total_amount_cents":q.total,"currency":q.currency,"valid":error.is_none(),"error":error}));
+                    response.push(json!({"id":item.id,"product_id":q.product.id,"name":q.product.name,"display_name":q.product.display_name,"image":q.product.image,"quantity":item.quantity,"pricing_name":q.pricing.as_ref().map(|p|&p.name),"plan_name":q.plan.as_ref().map(|p|&p.name),"period":q.period,"custom_price":item.custom_amount_cents,"unit_amount_cents":q.unit,"total_amount_cents":q.total,"currency":q.currency,"valid":error.is_none(),"error":error}));
                 }
                 Err(error) => {
                     valid = false;
-                    response.push(json!({"id":item.id,"product_id":item.product_id,"name":fallback.as_ref().map(|p|p.0.as_str()).unwrap_or("Unavailable product"),"display_name":fallback.as_ref().map(|p|p.1.as_str()),"image":fallback.as_ref().and_then(|p|p.2.as_deref()),"quantity":item.quantity,"pricing_name":item.pricing_id,"plan_name":item.plan_id,"period":item.period,"custom_price":item.custom_amount_cents.map(|c|c as f64/100.0),"currency":item.currency,"valid":false,"error":error.to_string()}));
+                    response.push(json!({"id":item.id,"product_id":item.product_id,"name":fallback.as_ref().map(|p|p.0.as_str()).unwrap_or("Unavailable product"),"display_name":fallback.as_ref().map(|p|p.1.as_str()),"image":fallback.as_ref().and_then(|p|p.2.as_deref()),"quantity":item.quantity,"pricing_name":item.pricing_id,"plan_name":item.plan_id,"period":item.period,"custom_price":item.custom_amount_cents,"currency":item.currency,"valid":false,"error":error.to_string()}));
                 }
             }
         }
@@ -491,7 +490,7 @@ impl CartService {
                     .to_ascii_lowercase()
             });
             let custom = match input.custom_price {
-                Some(price) if price != 0.0 => Some(ProductService::validate_price(price, true)?),
+                Some(price) if price != 0 => Some(ProductService::validate_price(price, true)?),
                 _ => None,
             };
             let variant = key(&product, &plan, &pricing, &period, custom);
@@ -761,7 +760,7 @@ impl CartService {
                 return Err(invalid("A cart containing recharge cannot use coupons"));
             }
             Some(
-                crate::handlers::parity_operations::coupon_discount(
+                crate::services::coupon_service::coupon_discount(
                     tx,
                     &p.owner,
                     code,
@@ -776,7 +775,7 @@ impl CartService {
                             ]
                         })
                         .collect::<Vec<_>>(),
-                    sum as f64 / 100.0,
+                    sum,
                     &currency,
                 )
                 .await?,
@@ -785,7 +784,7 @@ impl CartService {
             None
         };
         let discount = if let Some((_, discount)) = &coupon {
-            ProductService::validate_price(*discount, false)?
+            *discount
         } else {
             0
         };
@@ -793,16 +792,14 @@ impl CartService {
             .checked_sub(discount)
             .filter(|v| *v >= 0)
             .ok_or_else(|| invalid("Invalid cart discount"))?;
-        sqlx::query("INSERT INTO orders(id,owner,name,display_name,provider,quantity,price,currency,\"user\",state) VALUES($1,$2,$3,'Cart order',$4,1,$5,$6,$7,'Created')").bind(&order_id).bind(&p.owner).bind(format!("cart-{order_id}")).bind(provider.as_ref().map(|p|&p.id)).bind(net as f64/100.0).bind(&currency.to_ascii_uppercase()).bind(&p.id).execute(&mut **tx).await?;
+        sqlx::query("INSERT INTO orders(id,owner,name,display_name,provider,quantity,price,currency,\"user\",state) VALUES($1,$2,$3,'Cart order',$4,1,$5,$6,$7,'Created')").bind(&order_id).bind(&p.owner).bind(format!("cart-{order_id}")).bind(provider.as_ref().map(|p|&p.id)).bind(net).bind(&currency.to_ascii_uppercase()).bind(&p.id).execute(&mut **tx).await?;
+        let step = super::money::quantum(&currency)?;
         let mut cumulative = 0i64;
         let mut previous_reduction = 0i64;
         for (position, (item, q)) in items.iter().zip(quotes.iter()).enumerate() {
             cumulative += q.total;
-            let prefix = if sum == 0 {
-                0
-            } else {
-                ((discount as i128 * cumulative as i128) / sum as i128) as i64
-            };
+            let prefix =
+                super::money::prefix(sum / step, discount / step, cumulative / step) * step;
             let reduction = prefix - previous_reduction;
             previous_reduction = prefix;
             let amount = q.total - reduction;
@@ -835,7 +832,7 @@ impl CartService {
             .await?
             .unwrap_or(0);
         Ok(
-            json!({"total_amount_cents":ProductService::validate_price(order["price"].as_f64().unwrap_or(0.0),false)?,"currency":order["currency"],"order":order,"lines":lines,"cart_revision":revision}),
+            json!({"total_amount_cents":ProductService::validate_price(order["price"].as_i64().unwrap_or(0),false)?,"currency":order["currency"],"order":order,"lines":lines,"cart_revision":revision}),
         )
     }
 }
@@ -1040,84 +1037,6 @@ impl CartService {
     }
 }
 impl CartService {
-    pub fn legacy_inputs(p: &Principal, value: &Value) -> AppResult<Vec<CartItemInput>> {
-        let values = value
-            .as_array()
-            .ok_or_else(|| invalid("cart/productInfos must be an array"))?;
-        if values.len() > 100 {
-            return Err(invalid("Cart supports at most 100 lines"));
-        }
-        values
-            .iter()
-            .map(|v| {
-                if v.get("owner")
-                    .and_then(Value::as_str)
-                    .is_some_and(|owner| owner != p.owner)
-                {
-                    return Err(denied());
-                }
-                let reference = v
-                    .get("productId")
-                    .or_else(|| v.get("name"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| invalid("Cart product name is required"))?;
-                let quantity = v
-                    .get("quantity")
-                    .and_then(Value::as_i64)
-                    .and_then(|n| i32::try_from(n).ok())
-                    .ok_or_else(|| invalid("Cart quantity must be an integer"))?;
-                let string = |name: &str| {
-                    v.get(name)
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                };
-                let custom_price =
-                    if let Some(price) = v.get("customPrice").or_else(|| v.get("price")) {
-                        Some(
-                            price
-                                .as_f64()
-                                .ok_or_else(|| invalid("Cart price must be a number"))?,
-                        )
-                    } else {
-                        None
-                    };
-                Ok(CartItemInput {
-                    product_id: reference.into(),
-                    quantity,
-                    pricing_name: string("pricingName"),
-                    plan_name: string("planName"),
-                    period: string("period"),
-                    custom_price,
-                })
-            })
-            .collect()
-    }
-    pub async fn replace_legacy(
-        pool: &PgPool,
-        p: &Principal,
-        revision: i64,
-        value: &Value,
-    ) -> AppResult<Value> {
-        let mut items = Self::legacy_inputs(p, value)?;
-        for item in &mut items {
-            let product = Self::product(
-                &mut *pool.acquire().await?,
-                &p.owner,
-                &item.product_id,
-                false,
-            )
-            .await?;
-            if !product.is_recharge {
-                item.custom_price = None;
-            }
-        }
-        Self::replace(pool, p, ReplaceCart { revision, items }).await
-    }
-    pub fn legacy_projection(p: &Principal, cart: &Value) -> Value {
-        let items=cart["items"].as_array().into_iter().flatten().map(|v|json!({"owner":p.owner,"productId":v["product_id"],"name":v["name"],"displayName":v["display_name"],"image":v["image"],"quantity":v["quantity"],"pricingName":v["pricing_name"],"planName":v["plan_name"],"period":v["period"],"price":v["unit_amount_cents"].as_i64().unwrap_or(0) as f64/100.0,"currency":v["currency"],"isInvalid":v["valid"]!=true})).collect::<Vec<_>>();
-        json!({"cart":items,"cartRevision":cart["revision"]})
-    }
     /// Upstream place-order creates one pending multi-line order without mutating
     /// User.cart. Its caller explicitly selects a provider later at pay-order.
     pub async fn place_order(
@@ -1127,18 +1046,29 @@ impl CartService {
         provider: Option<&str>,
         coupon: Option<&str>,
     ) -> AppResult<Value> {
-        let mut inputs = Self::legacy_inputs(p, value)?;
-        if inputs.is_empty() {
-            return Err(invalid("Order has no products"));
+        let inputs = serde_json::from_value::<Vec<CartItemInput>>(value.clone())
+            .map_err(|_| invalid("Invalid order line"))?;
+        let id = Self::place_items(pool, p, inputs, provider, coupon).await?;
+        Self::order_result(pool, p, &id).await
+    }
+
+    /// A single product and a multi-line order share locks, quotes, stock
+    /// reservation, coupon allocation and immutable benefit snapshots.
+    pub async fn place_items(
+        pool: &PgPool,
+        p: &Principal,
+        mut inputs: Vec<CartItemInput>,
+        provider: Option<&str>,
+        coupon: Option<&str>,
+    ) -> AppResult<String> {
+        if inputs.is_empty() || inputs.len() > 100 {
+            return Err(invalid("Order must contain 1 to 100 products"));
         }
         let mut tx = pool.begin().await?;
         Self::actor(&mut tx, p, false).await?;
         for input in &mut inputs {
             let product = Self::product(&mut tx, &p.owner, &input.product_id, false).await?;
             input.product_id = product.id;
-            if !product.is_recharge {
-                input.custom_price = None;
-            }
         }
         let ids: Vec<String> = inputs.iter().map(|i| i.product_id.clone()).collect();
         let products: Vec<Product> =
@@ -1198,23 +1128,6 @@ impl CartService {
         )
         .await?;
         tx.commit().await?;
-        Self::order_result(pool, p, &id).await
-    }
-}
-
-impl CartService {
-    /// Call only after authorizing the parent order. No current catalogue join
-    /// can rewrite historical SKU, plan, pricing, price or quantity snapshots.
-    pub async fn legacy_order_projection(
-        pool: &PgPool,
-        order_id: &str,
-    ) -> AppResult<Option<Value>> {
-        let lines:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(l)||jsonb_build_object('owner',o.owner) FROM order_lines l JOIN orders o ON o.id=l.order_id WHERE l.order_id=$1 ORDER BY l.position,l.id").bind(order_id).fetch_all(pool).await?;
-        if lines.is_empty() {
-            return Ok(None);
-        }
-        let products: Vec<Value> = lines.iter().map(|v| v["product_name"].clone()).collect();
-        let infos:Vec<Value>=lines.iter().map(|v|json!({"owner":v["owner"],"name":v["product_name"],"displayName":v["display_name"],"price":v["unit_amount_cents"].as_i64().unwrap_or(0) as f64/100.0,"currency":v["currency"],"quantity":v["quantity"],"isRecharge":v["kind"]=="recharge","planName":v["plan_name"],"pricingName":v["pricing_name"],"period":v["period"],"createdTime":v["created_at"]})).collect();
-        Ok(Some(json!({"productInfos":infos,"products":products})))
+        Ok(id)
     }
 }

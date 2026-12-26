@@ -5,7 +5,6 @@
 //! without a database, using deterministic inputs and a test RSA key pair.
 
 use base64::Engine as _;
-use sha2::Digest;
 
 use casdog::models::Certificate;
 use casdog::services::SamlService;

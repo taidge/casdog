@@ -3,9 +3,7 @@ use salvo::prelude::*;
 use sqlx::{Pool, Postgres};
 
 use crate::error::{AppError, AppResult};
-use crate::models::{
-    CreateRecordRequest, RecordFilterRequest, RecordResponse, UpdateRecordRequest,
-};
+use crate::models::{RecordFilterRequest, RecordResponse};
 use crate::services::RecordService;
 
 #[endpoint(tags("records"), summary = "List records")]
@@ -75,50 +73,4 @@ pub async fn get_record(
 
     let record = RecordService::get_by_id(&pool, &id).await?;
     Ok(Json(record))
-}
-
-#[endpoint(tags("records"), summary = "Create record")]
-pub async fn create_record(
-    depot: &mut Depot,
-    body: JsonBody<CreateRecordRequest>,
-) -> AppResult<Json<RecordResponse>> {
-    let pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
-        .clone();
-
-    let record = RecordService::create(&pool, body.into_inner()).await?;
-    Ok(Json(record))
-}
-
-#[endpoint(tags("records"), summary = "Update record")]
-pub async fn update_record(
-    depot: &mut Depot,
-    id: PathParam<String>,
-    body: JsonBody<UpdateRecordRequest>,
-) -> AppResult<Json<RecordResponse>> {
-    let pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
-        .clone();
-
-    let record = RecordService::update(&pool, &id, body.into_inner()).await?;
-    Ok(Json(record))
-}
-
-#[endpoint(tags("records"), summary = "Delete record")]
-pub async fn delete_record(
-    depot: &mut Depot,
-    id: PathParam<String>,
-) -> AppResult<Json<serde_json::Value>> {
-    let pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
-        .clone();
-
-    RecordService::delete(&pool, &id).await?;
-    Ok(Json(serde_json::json!({
-        "status": "ok",
-        "msg": "Record deleted"
-    })))
 }

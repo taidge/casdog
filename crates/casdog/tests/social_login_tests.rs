@@ -1,7 +1,7 @@
 //! End-to-end browser OAuth regressions with a local HTTP IdP and disposable PostgreSQL.
 //! CASDOG_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:55489/casdog_parity
 //! cargo test -p casdog --test social_login_tests -- --ignored
-use casdog::{config::AppConfig, diesel_pool::create_diesel_pool, handlers::social_login::*};
+use casdog::{config::AppConfig, handlers::social_login::*};
 use salvo::{
     prelude::*,
     test::{ResponseExt, TestClient},
@@ -115,7 +115,6 @@ async fn social_browser_flow_is_scoped_single_use_and_does_not_link_claimed_emai
     AppConfig::load().unwrap();
     let url = std::env::var("CASDOG_TEST_DATABASE_URL").expect("set disposable DB URL");
     let pg = PgPool::connect(&url).await.unwrap();
-    let diesel = create_diesel_pool(&url).await.unwrap();
     let (idp, mock) = mock_provider().await;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let org = format!("social-{suffix}");
@@ -145,11 +144,8 @@ async fn social_browser_flow_is_scoped_single_use_and_does_not_link_claimed_emai
     sqlx::query("INSERT INTO users(id,owner,name,display_name,password_hash,is_admin) VALUES($1,'built-in',$2,'Network approver','unused',true)").bind(&administrator).bind(&administrator_name).execute(&pg).await.unwrap();
     let now = chrono::Utc::now();
     let bearer=jsonwebtoken::encode(&jsonwebtoken::Header::default(),&json!({"sub":administrator,"owner":"built-in","name":administrator_name,"is_admin":true,"iat":now.timestamp(),"issued_at_ms":now.timestamp_millis(),"exp":now.timestamp()+3600,"iss":AppConfig::get().jwt.issuer}),&jsonwebtoken::EncodingKey::from_secret(AppConfig::get().jwt.secret.as_bytes())).unwrap();
-    let approval_service = Service::new(casdog::routes::create_router()).hoop(
-        salvo::affix_state::AffixList::new()
-            .inject(pg.clone())
-            .inject(diesel.clone()),
-    );
+    let approval_service = Service::new(casdog::routes::create_router())
+        .hoop(salvo::affix_state::AffixList::new().inject(pg.clone()));
     assert_eq!(
         TestClient::post(format!(
             "http://localhost/api/providers/{provider_id}/network-approval"
@@ -161,14 +157,10 @@ async fn social_browser_flow_is_scoped_single_use_and_does_not_link_claimed_emai
         .status_code,
         Some(StatusCode::OK)
     );
-    let make_service = |pg: PgPool, diesel| {
+    let make_service = |pg: PgPool| {
         Service::new(
             Router::with_path("api/auth")
-                .hoop(
-                    salvo::affix_state::AffixList::new()
-                        .inject(pg.clone())
-                        .inject(diesel),
-                )
+                .hoop(salvo::affix_state::AffixList::new().inject(pg.clone()))
                 .push(Router::with_path("providers").get(list_social_providers))
                 .push(Router::with_path("session").post(consume_social_session))
                 .push(
@@ -179,13 +171,13 @@ async fn social_browser_flow_is_scoped_single_use_and_does_not_link_claimed_emai
         )
     };
 
-    let service = make_service(pg.clone(), diesel.clone());
+    let service = make_service(pg.clone());
     let other_pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .connect(&url)
         .await
         .unwrap();
-    let other_service = make_service(other_pool.clone(), diesel);
+    let other_service = make_service(other_pool.clone());
 
     let mut discovery = TestClient::get(format!(
         "http://localhost/api/auth/providers?application={app_a}"

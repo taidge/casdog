@@ -3,7 +3,6 @@
 use super::social_login::{application_conn, cookie, pg_pool, public_origin, set_cookie};
 use crate::{
     config::AppConfig,
-    diesel_pool::DieselPool,
     error::{AppError, AppResult},
     models::{Application, Organization, Provider, User, UserResponse},
     services::{
@@ -273,9 +272,24 @@ async fn policy(
     Ok((user, org, app, factors, methods))
 }
 
+#[derive(salvo::oapi::ToSchema, serde::Serialize)]
+#[serde(untagged)]
+pub enum LoginOutcome {
+    Authenticated(Box<crate::services::auth_service::LoginResponse>),
+    Challenge {
+        mfa_required: bool,
+        mfa_types: Vec<String>,
+        token: String,
+        expires_in: i64,
+    },
+}
+
 /// Initial password login. The service verifies the password before any browser
 /// proof exists; the response never contains the proof cookie's raw secret.
-#[endpoint(tags("Authentication"))]
+#[endpoint(tags("Authentication"),request_body(content=LoginRequest),responses(
+    (status_code=200,body=LoginOutcome,description="Authenticated account or pending second factor"),
+    (status_code=401,description="Authentication failed")
+))]
 pub async fn login(
     depot: &mut Depot,
     req: &mut Request,
@@ -315,17 +329,15 @@ pub async fn login(
     let client_id = request.client_id.clone();
     let context = json!({"response_type":request.response_type,"redirect_uri":request.redirect_uri,"scope":request.scope,"state":request.state,"nonce":request.nonce,"code_challenge":request.code_challenge,"code_challenge_method":request.code_challenge_method,"master_stamp":proof_hash(org_master.as_deref().unwrap_or_default()),"client_id":client_id});
     request.passcode = None;
-    let diesel = depot
-        .get_typed::<DieselPool>()
+    let app_pool = depot
+        .get_typed::<sqlx::PgPool>()
         .cloned()
         .map_err(|_| AppError::Internal("Database pool unavailable".into()))?;
-    let auth = AuthService::new(UserService::new(diesel.clone())).with_pg_pool(pg.clone());
-    let result = auth.login(&diesel, request).await?;
+    let auth = AuthService::new(UserService::new(app_pool.clone()));
+    let result = auth.login(request).await?;
     if result.mfa_required != Some(true) {
         set_cookie(res, COOKIE, "", 0, public_origin()?.starts_with("https://"));
-        return Ok(Json(
-            serde_json::to_value(result).map_err(|e| AppError::Internal(e.to_string()))?,
-        ));
+        return Ok(Json(json!(LoginOutcome::Authenticated(Box::new(result)))));
     }
     origin(req)?;
     let before = before.ok_or_else(denied)?;
@@ -358,9 +370,12 @@ pub async fn login(
         300,
         public_origin()?.starts_with("https://"),
     );
-    Ok(Json(
-        json!({"mfa_required":true,"mfa_types":methods,"token":"","expires_in":0}),
-    ))
+    Ok(Json(json!(LoginOutcome::Challenge {
+        mfa_required: true,
+        mfa_types: methods,
+        token: String::new(),
+        expires_in: 0
+    })))
 }
 /// Called only after a server-verified first factor. Request bodies never set
 /// the primary_factor context used by passkey login.
@@ -567,11 +582,11 @@ pub(crate) async fn primary_login_result(
             user.last_change_password_time.as_deref(),
             (org.password_expire_days > 0).then_some(org.password_expire_days),
         )?;
-    let diesel = depot
-        .get_typed::<DieselPool>()
+    let app_pool = depot
+        .get_typed::<sqlx::PgPool>()
         .cloned()
         .map_err(|_| AppError::Internal("Database pool unavailable".into()))?;
-    let auth = AuthService::new(UserService::new(diesel));
+    let auth = AuthService::new(UserService::new(app_pool));
     let response: UserResponse = user.clone().into();
     let mut claims = auth.claims_for_user(&response);
     claims.issued_at_ms = Some(created_at.timestamp_millis());

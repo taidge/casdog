@@ -12,7 +12,7 @@ use crate::services::providers::payment_provider::{
 
 // PayPal uses major-unit decimal strings. JPY, HUF and TWD do not accept
 // decimals: https://developer.paypal.com/api/codes/currency .
-fn paypal_format_amount(amount: f64, currency: &str) -> AppResult<String> {
+fn paypal_format_amount(amount: i64, currency: &str) -> AppResult<String> {
     let currency = currency.to_ascii_uppercase();
     if !matches!(
         currency.as_str(),
@@ -48,18 +48,18 @@ fn paypal_format_amount(amount: f64, currency: &str) -> AppResult<String> {
     }
     crate::services::ProductService::validate_price(amount, true)?;
     if matches!(currency.as_str(), "JPY" | "HUF" | "TWD") {
-        if amount.fract() != 0.0 {
+        if amount % 100 != 0 {
             return Err(AppError::Validation(
                 "PayPal requires a whole-unit amount for this currency".into(),
             ));
         }
-        Ok(format!("{amount:.0}"))
+        Ok((amount / 100).to_string())
     } else {
-        Ok(format!("{amount:.2}"))
+        Ok(format!("{}.{:02}", amount / 100, amount % 100))
     }
 }
 
-fn paypal_parse_amount(value: &str, currency: &str) -> AppResult<f64> {
+fn paypal_parse_amount(value: &str, currency: &str) -> AppResult<i64> {
     if value.is_empty()
         || value.len() > 32
         || !value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
@@ -68,9 +68,7 @@ fn paypal_parse_amount(value: &str, currency: &str) -> AppResult<f64> {
             "PayPal returned an invalid monetary value".into(),
         ));
     }
-    let amount = value
-        .parse::<f64>()
-        .map_err(|_| AppError::Authentication("PayPal returned an invalid amount".into()))?;
+    let amount = crate::services::money::minor(value, true)?;
     paypal_format_amount(amount, currency)?;
     Ok(amount)
 }
@@ -494,7 +492,10 @@ impl PaymentProvider for PayPalPaymentProvider {
             .await
     }
     async fn pay(&self, req: &PayRequest) -> AppResult<PayResponse> {
-        let total_amount = req.price * req.quantity as f64;
+        let total_amount = req
+            .price
+            .checked_mul(i64::from(req.quantity))
+            .ok_or_else(|| AppError::Validation("Invalid total".into()))?;
         if req.quantity <= 0 {
             return Err(AppError::Validation(
                 "Payment quantity must be positive".into(),
@@ -607,7 +608,8 @@ impl PaymentProvider for PayPalPaymentProvider {
         let amount = event["resource"]["amount"]["value"]
             .as_str()
             .or_else(|| event["resource"]["purchase_units"][0]["amount"]["value"].as_str())
-            .and_then(|value| value.parse::<f64>().ok());
+            .map(|value| crate::services::money::minor(value, false))
+            .transpose()?;
         let currency = event["resource"]["amount"]["currency_code"]
             .as_str()
             .or_else(|| event["resource"]["purchase_units"][0]["amount"]["currency_code"].as_str())

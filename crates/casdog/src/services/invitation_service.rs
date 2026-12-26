@@ -89,6 +89,14 @@ impl InvitationService {
         pool: &PgPool,
         req: CreateInvitationRequest,
     ) -> AppResult<InvitationResponse> {
+        if req.is_regexp == Some(true)
+            || req.quota.is_some_and(|q| q < -1)
+            || req.code.as_deref().is_some_and(|c| c.trim().is_empty())
+        {
+            return Err(AppError::Validation(
+                "An exact code and quota >= -1 are required".into(),
+            ));
+        }
         let id = Uuid::new_v4().to_string();
         let now = chrono::Utc::now();
 
@@ -140,6 +148,14 @@ impl InvitationService {
         id: &str,
         req: UpdateInvitationRequest,
     ) -> AppResult<InvitationResponse> {
+        if req.is_regexp == Some(true)
+            || req.quota.is_some_and(|q| q < -1)
+            || req.code.as_deref().is_some_and(|c| c.trim().is_empty())
+        {
+            return Err(AppError::Validation(
+                "An exact code and quota >= -1 are required".into(),
+            ));
+        }
         let now = chrono::Utc::now();
 
         sqlx::query(
@@ -194,73 +210,51 @@ impl InvitationService {
         pool: &PgPool,
         req: VerifyInvitationRequest,
     ) -> AppResult<VerifyInvitationResponse> {
-        let invitation: Option<Invitation> = sqlx::query_as(
-            r#"
-            SELECT id, owner, name, created_at, updated_at, display_name, code, is_regexp,
-                   quota, used_count, application, username, email, phone, signup_group,
-                   default_code, state
-            FROM invitations
-            WHERE code = $1 AND state = 'Active'
-            "#,
+        let valid = Self::lookup(
+            &mut *pool.acquire().await?,
+            &req.owner,
+            &req.code,
+            req.application.as_deref(),
+            false,
         )
-        .bind(&req.code)
-        .fetch_optional(pool)
-        .await?;
-
-        match invitation {
-            Some(inv) => {
-                // Check if application matches (if specified)
-                if let Some(ref app) = req.application {
-                    if let Some(ref inv_app) = inv.application {
-                        if inv_app != app {
-                            return Ok(VerifyInvitationResponse {
-                                valid: false,
-                                message: Some(
-                                    "Invitation code is not valid for this application".to_string(),
-                                ),
-                            });
-                        }
-                    }
-                }
-
-                // Check quota
-                if inv.used_count >= inv.quota {
-                    return Ok(VerifyInvitationResponse {
-                        valid: false,
-                        message: Some("Invitation code has reached its usage limit".to_string()),
-                    });
-                }
-
-                Ok(VerifyInvitationResponse {
-                    valid: true,
-                    message: None,
-                })
-            }
-            None => Ok(VerifyInvitationResponse {
-                valid: false,
-                message: Some("Invalid invitation code".to_string()),
-            }),
-        }
+        .await?
+        .is_some();
+        Ok(VerifyInvitationResponse {
+            valid,
+            message: (!valid).then(|| "Invalid or exhausted invitation".into()),
+        })
     }
 
-    pub async fn use_invitation(pool: &PgPool, code: &str) -> AppResult<()> {
-        let result = sqlx::query(
-            r#"
-            UPDATE invitations
-            SET used_count = used_count + 1
-            WHERE code = $1 AND state = 'Active' AND used_count < quota
-            "#,
-        )
-        .bind(code)
-        .execute(pool)
-        .await?;
+    pub(crate) async fn redeem(
+        conn: &mut sqlx::PgConnection,
+        owner: &str,
+        code: &str,
+        application: Option<&str>,
+    ) -> AppResult<String> {
+        Self::lookup(conn, owner, code, application, true)
+            .await?
+            .ok_or_else(|| AppError::Validation("Invalid or exhausted invitation".into()))
+    }
 
-        if result.rows_affected() == 0 {
-            return Err(AppError::Validation(
-                "Invalid or exhausted invitation code".to_string(),
-            ));
+    async fn lookup(
+        conn: &mut sqlx::PgConnection,
+        owner: &str,
+        code: &str,
+        application: Option<&str>,
+        redeem: bool,
+    ) -> AppResult<Option<String>> {
+        let mut q = sqlx::QueryBuilder::new(if redeem {
+            "UPDATE invitations SET used_count=used_count+1,updated_at=now()"
+        } else {
+            "SELECT id FROM invitations"
+        });
+        q.push(" WHERE owner=").push_bind(owner)
+          .push(" AND btrim(code)=").push_bind(code.trim())
+          .push(" AND state='Active' AND (quota=-1 OR used_count<quota) AND (application IS NULL OR application IN ('','All') OR application=")
+          .push_bind(application).push(")");
+        if redeem {
+            q.push(" RETURNING id");
         }
-
-        Ok(())
+        Ok(q.build_query_scalar().fetch_optional(conn).await?)
     }
 }

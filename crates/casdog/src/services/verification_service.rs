@@ -33,7 +33,6 @@ enum CaptchaChallengeKind {
     External {
         provider_ref: String,
         provider_type: String,
-        site_key: Option<String>,
     },
 }
 
@@ -295,7 +294,6 @@ impl VerificationService {
                 CaptchaChallengeKind::External {
                     provider_ref: provider_ref.clone(),
                     provider_type: provider_type.clone(),
-                    site_key: site_key.clone(),
                 },
             )?;
 

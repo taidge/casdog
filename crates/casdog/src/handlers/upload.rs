@@ -5,7 +5,6 @@ use salvo::prelude::*;
 use serde::Serialize;
 use sqlx::{Pool, Postgres};
 
-use crate::diesel_pool::DieselPool;
 use crate::error::AppError;
 use crate::models::{CreateGroupRequest, CreatePermissionRequest, CreateRoleRequest};
 use crate::services::providers::storage_provider::{StorageProvider, get_storage_provider};
@@ -20,13 +19,7 @@ pub struct UploadResponse {
     pub file_type: String,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
-pub struct BulkUploadResponse {
-    pub total: usize,
-    pub created: usize,
-    pub failed: usize,
-    pub errors: Vec<String>,
-}
+pub use crate::services::user_import_service::BulkUploadResponse;
 
 fn normalize_value(value: &str) -> String {
     value
@@ -132,11 +125,7 @@ fn optional_field(record: &HashMap<String, String>, key: &str) -> Option<String>
 async fn require_upload_context(
     depot: &mut Depot,
     req: &mut Request,
-) -> Result<(DieselPool, Pool<Postgres>, String), AppError> {
-    let diesel_pool = depot
-        .get_typed::<DieselPool>()
-        .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
-        .clone();
+) -> Result<(Pool<Postgres>, String), AppError> {
     let pg_pool = depot
         .get_typed::<Pool<Postgres>>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
@@ -154,7 +143,7 @@ async fn require_upload_context(
         .unwrap_or_else(|_| "built-in".to_string());
     let owner = req.form::<String>("owner").await.unwrap_or(user_owner);
 
-    Ok((diesel_pool, pg_pool, owner))
+    Ok((pg_pool, owner))
 }
 
 #[endpoint(tags("Resources"), summary = "Upload users")]
@@ -245,7 +234,7 @@ pub async fn upload_groups(
     depot: &mut Depot,
     req: &mut Request,
 ) -> Result<Json<BulkUploadResponse>, AppError> {
-    let (_pool, pg_pool, owner) = require_upload_context(depot, req).await?;
+    let (pg_pool, owner) = require_upload_context(depot, req).await?;
     let records = read_upload_records(req).await?;
 
     let mut created = 0usize;
@@ -299,7 +288,7 @@ pub async fn upload_roles(
     depot: &mut Depot,
     req: &mut Request,
 ) -> Result<Json<BulkUploadResponse>, AppError> {
-    let (pool, _pg_pool, owner) = require_upload_context(depot, req).await?;
+    let (pool, owner) = require_upload_context(depot, req).await?;
     let records = read_upload_records(req).await?;
     let role_service = RoleService::new(pool);
 
@@ -345,7 +334,7 @@ pub async fn upload_permissions(
     depot: &mut Depot,
     req: &mut Request,
 ) -> Result<Json<BulkUploadResponse>, AppError> {
-    let (pool, _pg_pool, owner) = require_upload_context(depot, req).await?;
+    let (pool, owner) = require_upload_context(depot, req).await?;
     let records = read_upload_records(req).await?;
     let permission_service = PermissionService::new(pool);
 
@@ -506,7 +495,7 @@ pub async fn upload_resource(
             "Upload owner belongs to another organization".into(),
         ));
     }
-    crate::handlers::parity_resources::service::identity(&owner, "resource")?;
+    crate::services::parity_resource_service::identity(&owner, "resource")?;
     if std::path::Path::new(&tag)
         .components()
         .any(|part| !matches!(part, std::path::Component::Normal(_)))
@@ -601,6 +590,14 @@ pub async fn upload_resource(
             "Object key or file extension exceeds storage limits".into(),
         ));
     }
+    let reservation = crate::services::storage_service::reserve_upload(
+        &pool,
+        &principal,
+        &owner,
+        provider.as_ref(),
+        &object_key,
+    )
+    .await?;
     // Upload to storage provider
     let url = storage
         .upload(&object_key, &file_bytes, &content_type)
@@ -631,13 +628,7 @@ pub async fn upload_resource(
         },
     };
 
-    let resource = match ResourceService::create(&pool, resource_req).await {
-        Ok(resource) => resource,
-        Err(error) => {
-            let _ = storage.delete(&object_key).await;
-            return Err(error);
-        }
-    };
+    let resource = ResourceService::insert(&pool, resource_req, Some(reservation)).await?;
     let url = if local_root.is_some() {
         format!("/api/download-resource/{}", resource.id)
     } else {
@@ -931,14 +922,14 @@ pub async fn resource_url(
         ("id" = String, Path, description = "Resource ID"),
     ),
     responses(
-        (status_code = 200, description = "Resource and file deleted successfully"),
+        (status_code = 204, description = "Resource unlinked, managed object queued for deletion"),
         (status_code = 404, description = "Resource not found"),
     )
 )]
 pub async fn delete_resource_with_file(
     depot: &mut Depot,
     req: &mut Request,
-) -> Result<&'static str, AppError> {
+) -> Result<StatusCode, AppError> {
     let pool = depot
         .get_typed::<sqlx::PgPool>()
         .cloned()
@@ -947,32 +938,8 @@ pub async fn delete_resource_with_file(
     let id = req
         .param::<String>("id")
         .ok_or_else(|| AppError::Validation("Resource ID required".into()))?;
-    let mut tx = pool.begin().await?;
-    let resource: crate::models::Resource = sqlx::query_as(
-        "SELECT resources.*,user_id AS \"user\" FROM resources WHERE id=$1 FOR UPDATE",
-    )
-    .bind(&id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Resource not found".into()))?;
-    let resource: crate::models::ResourceResponse = resource.into();
-    authorize_file(&principal, &resource)?;
-    // The provider lookup uses the current transaction so a one-slot pool works.
-    // Release no resource lock before the corresponding object is removed.
-    let (storage, key) = resource_storage(&mut tx, &principal, &resource).await?;
-    match tokio::time::timeout(std::time::Duration::from_secs(30), storage.delete(&key))
-        .await
-        .map_err(|_| AppError::Internal("Storage delete timed out".into()))?
-    {
-        Ok(()) | Err(AppError::NotFound(_)) => {}
-        Err(error) => return Err(error),
-    }
-    sqlx::query("DELETE FROM resources WHERE id=$1")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok("Resource deleted")
+    ResourceService::delete(&pool, &id, &principal).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Download a resource file by ID.

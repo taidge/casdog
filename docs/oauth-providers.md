@@ -104,8 +104,8 @@ JWKS responses use the same 1 MiB response bound, timeouts and redirect refusal.
 At most 32 keys are accepted. Private JWK components, symmetric keys, ambiguous
 matching keys, incompatible `alg`/`use`/`key_ops`, weak RSA keys and invalid EC
 points are rejected. Accepted signatures are RS256/384/512, PS256/384/512 and
-ES256; RSA moduli must be 2048–8192 bits with a public exponent of at most
-32 bits, and ES256 requires P-256. HMAC,
+ES256/ES384; RSA moduli must be 2048–8192 bits with a public exponent of at most
+32 bits, ES256 requires P-256 and ES384 requires P-384. HMAC,
 `none`, unsupported curves/algorithms and token-supplied key URLs are rejected.
 The algorithm must also be advertised by discovery (RS256 is the default when
 the metadata field is absent). Duplicate JSON members in JOSE, claims and
@@ -138,7 +138,7 @@ redemption retain their current configuration/grant checks.
 ### Token endpoint client authentication
 
 Generic OAuth/OIDC accepts `method` values `client_secret_basic`,
-`client_secret_post` and `none`. Historical `POST`/`post` means
+`client_secret_post`, `private_key_jwt` and `none`. Historical `POST`/`post` means
 `client_secret_post`. For OIDC, an explicit method must appear in discovery's
 `token_endpoint_auth_methods_supported`. With no configured method, Casdog
 selects an advertised supported method in basic, post, none order; missing
@@ -149,8 +149,57 @@ before building the HTTP Basic header.
 
 Token templates supply their own form protocol and permit only the post
 method. Unknown methods and nonempty method overrides on built-in vendor
-adapters are rejected rather than saved and ignored. `private_key_jwt`, mTLS,
+adapters are rejected rather than saved and ignored. mTLS,
 encrypted ID tokens and OIDC hybrid/implicit response flows are not implemented.
+
+### Private-key client assertions
+
+Set `method` to `private_key_jwt` and put a JSON-encoded string in the existing
+secret field `client_secret`:
+
+```json
+{"private_key":"-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n","algorithm":"RS256","kid":"registered-client-key"}
+```
+
+The value above illustrates the format; supply a real PKCS#8 PEM private key.
+`algorithm` is required, `kid` is optional, and unknown/duplicate fields are
+rejected. Register the corresponding **public** key with the remote issuer;
+the local Provider's secret is not a public JWKS document. Supported signing
+algorithms are RS256/384/512, PS256/384/512, ES256 and ES384 with the same RSA
+size limits and exact P-256/P-384 curve requirements used for ID tokens. The
+JSON is limited to 65536 bytes, the PEM to 32768 bytes and `kid` to 256 bytes.
+Encrypted PEM, PKCS#1/SEC1-only keys, symmetric secrets and unsupported
+algorithms are rejected. Client IDs must be nonempty, at most 2048 bytes, and
+free of control characters.
+
+For OIDC the discovery document must advertise `private_key_jwt`. If it also
+declares `token_endpoint_auth_signing_alg_values_supported`, that list must
+include the configured algorithm. When this optional list is absent, the
+explicitly configured, pre-registered algorithm is used. This method requires
+explicit configuration; automatic method selection continues to prefer the
+existing basic/post/none choices. Token URL templates cannot be combined with
+private-key assertions.
+
+For every token request Casdog creates a new signed assertion whose `iss` and
+`sub` are the client ID, whose `aud` is the actual normalized token endpoint
+URL, and whose `iat`/`exp` span 120 seconds. Each assertion has a new random
+UUID `jti`; the remote authorization server is responsible for enforcing its
+assertion replay policy. The assertion and standard assertion-type URN are
+POST form fields alongside the authorization code, redirect URI, client ID
+and any PKCE verifier. The request sends neither the private key as
+`client_secret` nor a Basic authorization header. Keys/assertions never enter
+the browser authorization URL or error diagnostics.
+
+Normal native and compatibility Provider reads mask the entire `client_secret`
+as `***`; marker updates preserve it. Key/algorithm changes invalidate current
+configuration-bound flows and private-network approval. Changing to another
+method or a built-in adapter while retaining a recognizable private signing
+credential is rejected, so a masked key cannot accidentally be posted as a
+shared secret. Replace or clear that credential explicitly when changing its
+purpose. Store the key only in this secret field, not public `cert` or metadata
+fields. The existing durable browser nonce, tenant restrictions, explicit
+account linking, MFA and approval checks also apply to this authentication
+method.
 
 ## Custom HTTP headers
 
@@ -346,3 +395,10 @@ discovery/basic/post/public-client HTTP exchanges, ID-token-only identity,
 UserInfo subject agreement and PostgreSQL regressions for durable nonce,
 cross-instance completion, tenant isolation, account linking, MFA and approval
 revocation between separate network requests.
+
+`oidc_client_auth_tests` adds RSA/P-256/P-384 client assertion vectors, ES384
+identity and SHA-384 `at_hash` checks, real registered-key token exchanges,
+normal Provider masking/retain/invalid-write behavior and PostgreSQL tests for
+cross-instance identity, key rotation, linking and MFA. Browser coverage also
+creates an issuer-only private-key Provider in Glory and performs a real
+assertion-authenticated exchange followed by ES384 ID-token-only sign-in.

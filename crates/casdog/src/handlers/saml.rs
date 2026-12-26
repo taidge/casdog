@@ -5,7 +5,6 @@ use salvo::prelude::*;
 use sqlx::{Pool, Postgres};
 
 use crate::config::AppConfig;
-use crate::diesel_pool::DieselPool;
 use crate::error::{AppError, AppResult};
 use crate::models::{Application, Certificate, User};
 use crate::services::{AppService, ProviderService, SamlService, UserService};
@@ -134,7 +133,7 @@ fn append_query_param(url: &str, key: &str, value: &str) -> String {
     format!("{url}{separator}{key}={value}")
 }
 
-async fn load_current_user(depot: &Depot, pool: &DieselPool) -> AppResult<Option<User>> {
+async fn load_current_user(depot: &Depot, pool: &sqlx::PgPool) -> AppResult<Option<User>> {
     let Ok(user_id) = depot.get::<String>("user_id").cloned() else {
         return Ok(None);
     };
@@ -146,7 +145,7 @@ async fn load_current_user(depot: &Depot, pool: &DieselPool) -> AppResult<Option
 #[endpoint(tags("SAML"), summary = "Get SAML IdP metadata")]
 pub async fn saml_metadata(req: &mut Request, depot: &mut Depot) -> Result<String, AppError> {
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let pg_pool = depot
@@ -249,7 +248,7 @@ pub async fn saml_redirect(
     let login_hint = req.query::<String>("login_hint");
 
     let pool = depot
-        .get_typed::<DieselPool>()
+        .get_typed::<sqlx::PgPool>()
         .map_err(|_| AppError::Internal("Database pool not available".to_string()))?
         .clone();
     let pg_pool = depot

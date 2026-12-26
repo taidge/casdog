@@ -87,18 +87,12 @@ pub async fn update_ticket(
 }
 
 #[endpoint(tags("Ticket"), summary = "Delete ticket")]
-pub async fn delete_ticket(
-    depot: &mut Depot,
-    id: PathParam<String>,
-) -> AppResult<Json<serde_json::Value>> {
+pub async fn delete_ticket(depot: &mut Depot, id: PathParam<String>) -> AppResult<StatusCode> {
     let pool = depot
         .get_typed::<Pool<Postgres>>()
         .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
         .clone();
 
     TicketService::delete(&pool, &id).await?;
-    Ok(Json(serde_json::json!({
-        "status": "ok",
-        "msg": "Ticket deleted"
-    })))
+    Ok(StatusCode::NO_CONTENT)
 }

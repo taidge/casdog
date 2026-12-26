@@ -1,6 +1,5 @@
 //! Real PostgreSQL regressions for consent, due work, wallet debits and the
 //! reconciliation scheduler. No global clock/env mutation or real gateways.
-use casdog::services::providers::payment_provider::PaymentProvider;
 use casdog::services::{
     PaymentFlowService, payment_reconcile_scheduler::PaymentReconcileScheduler as Reconcile,
     subscription_renewal_service::SubscriptionRenewalService as Renew,
@@ -62,12 +61,12 @@ impl Fixture {
         .await
         .unwrap();
         for (id, name, admin) in [(&f.user, "buyer", false), (&f.admin, "admin", true)] {
-            sqlx::query("INSERT INTO users(id,owner,name,display_name,password_hash,is_admin,balance) VALUES($1,$2,$3,$3,'unused',$4,100)").bind(id).bind(&f.owner).bind(name).bind(admin).execute(&f.pool).await.unwrap();
+            sqlx::query("INSERT INTO users(id,owner,name,display_name,password_hash,is_admin,balance) VALUES($1,$2,$3,$3,'unused',$4,10000)").bind(id).bind(&f.owner).bind(name).bind(admin).execute(&f.pool).await.unwrap();
         }
         sqlx::query("INSERT INTO roles(id,owner,name,display_name,is_enabled) VALUES($1,$2,'premium','Premium',true)").bind(&f.role).bind(&f.owner).execute(&f.pool).await.unwrap();
-        sqlx::query("INSERT INTO plans(id,owner,name,display_name,price_per_month,price_per_year,currency,role,is_enabled) VALUES($1,$2,'premium','Premium',10,100,'USD',$3,true)").bind(&f.plan).bind(&f.owner).bind(&f.role).execute(&f.pool).await.unwrap();
+        sqlx::query("INSERT INTO plans(id,owner,name,display_name,price_per_month,price_per_year,currency,role,is_enabled) VALUES($1,$2,'premium','Premium',1000,10000,'USD',$3,true)").bind(&f.plan).bind(&f.owner).bind(&f.role).execute(&f.pool).await.unwrap();
         sqlx::query("INSERT INTO pricings(id,owner,name,display_name,plans,is_enabled) VALUES($1,$2,'public','Public',$3,true)").bind(&f.pricing).bind(&f.owner).bind(json!([f.plan]).to_string()).execute(&f.pool).await.unwrap();
-        sqlx::query("INSERT INTO products(id,owner,name,display_name,price,quantity,currency,plan_id) VALUES($1,$2,'membership','Membership',10,-1,'USD',$3)").bind(&f.product).bind(&f.owner).bind(&f.plan).execute(&f.pool).await.unwrap();
+        sqlx::query("INSERT INTO products(id,owner,name,display_name,price,quantity,currency,plan_id) VALUES($1,$2,'membership','Membership',1000,-1,'USD',$3)").bind(&f.product).bind(&f.owner).bind(&f.plan).execute(&f.pool).await.unwrap();
         sqlx::query("INSERT INTO providers(id,owner,name,display_name,category,type) VALUES($1,$2,'wallet','Wallet','Payment','Balance')").bind(&f.provider).bind(&f.owner).execute(&f.pool).await.unwrap();
         // Use the normal buy-product handler and the atomic paid benefit path.
         let app = f.app();
@@ -119,7 +118,7 @@ impl Fixture {
     async fn due(&self) -> DateTime<Utc> {
         sqlx::query_scalar("UPDATE subscriptions SET end_date=clock_timestamp()+interval '1 hour' WHERE id=$1 RETURNING end_date").bind(&self.subscription).fetch_one(&self.pool).await.unwrap()
     }
-    async fn wallet(&self) -> f64 {
+    async fn wallet(&self) -> i64 {
         sqlx::query_scalar("SELECT balance FROM users WHERE id=$1")
             .bind(&self.user)
             .fetch_one(&self.pool)
@@ -154,6 +153,7 @@ impl Fixture {
             .unwrap();
         for sql in [
             "DELETE FROM subscriptions WHERE owner=$1",
+            "DELETE FROM order_lines WHERE order_id IN(SELECT id FROM orders WHERE owner=$1)",
             "DELETE FROM order_benefits WHERE order_id IN(SELECT id FROM orders WHERE owner=$1)",
             "DELETE FROM transactions WHERE owner=$1",
             "DELETE FROM orders WHERE owner=$1",
@@ -195,7 +195,7 @@ async fn balance_due_work_is_single_debit_single_period_across_pools_and_restart
     let (a, b) = tokio::join!(Renew::run_once(&f.pool, 10), Renew::run_once(&second, 10));
     a.unwrap();
     b.unwrap();
-    assert_eq!(f.wallet().await, 80.0);
+    assert_eq!(f.wallet().await, 8000);
     assert_eq!(f.count("orders").await, 2);
     assert_eq!(f.count("payments").await, 2);
     assert_eq!(f.count("transactions").await, 2);
@@ -226,7 +226,7 @@ async fn balance_due_work_is_single_debit_single_period_across_pools_and_restart
             .as_deref(),
         Some("paid")
     );
-    assert_eq!(f.wallet().await, 80.0);
+    assert_eq!(f.wallet().await, 8000);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM user_roles WHERE user_id=$1")
             .bind(&f.user)
@@ -270,7 +270,7 @@ async fn insufficient_balance_retries_same_order_and_optout_stops_pending_work()
     Renew::set_auto_renew(&f.pool, &f.subscription, &f.owner, &f.user, false, false)
         .await
         .unwrap();
-    sqlx::query("UPDATE users SET balance=50 WHERE id=$1")
+    sqlx::query("UPDATE users SET balance=5000 WHERE id=$1")
         .bind(&f.user)
         .execute(&f.pool)
         .await
@@ -283,7 +283,7 @@ async fn insufficient_balance_retries_same_order_and_optout_stops_pending_work()
     .await
     .unwrap();
     Renew::run_once(&f.pool, 10).await.unwrap();
-    assert_eq!(f.wallet().await, 50.0);
+    assert_eq!(f.wallet().await, 5000);
     assert_eq!(
         Renew::status(&f.pool, &f.subscription)
             .await
@@ -313,7 +313,7 @@ async fn current_catalog_and_consent_limits_block_debit_without_permanent_role_g
         f.enable().await;
         f.due().await;
         let (sql, id) = match change {
-            "price" => ("UPDATE plans SET price_per_month=11 WHERE id=$1", &f.plan),
+            "price" => ("UPDATE plans SET price_per_month=1100 WHERE id=$1", &f.plan),
             "plan" => ("UPDATE plans SET is_enabled=false WHERE id=$1", &f.plan),
             "pricing" => (
                 "UPDATE pricings SET is_enabled=false WHERE id=$1",
@@ -331,7 +331,7 @@ async fn current_catalog_and_consent_limits_block_debit_without_permanent_role_g
         Renew::run_once(&f.pool, 10).await.unwrap();
         let state = Renew::status(&f.pool, &f.subscription).await.unwrap();
         assert_eq!(state.state.as_deref(), Some("blocked"), "{change}");
-        assert_eq!(f.wallet().await, 90.0);
+        assert_eq!(f.wallet().await, 9000);
         assert_eq!(f.count("orders").await, 1);
         f.cleanup().await;
     }
@@ -377,7 +377,7 @@ async fn renewal_consent_requires_beneficiary_and_finite_proven_purchase_legacy_
     tx.commit().await.unwrap();
     Renew::run_once(&f.pool, 10).await.unwrap();
     assert_eq!(f.count("orders").await, 1);
-    assert_eq!(f.wallet().await, 90.0);
+    assert_eq!(f.wallet().await, 9000);
     sqlx::query("UPDATE subscriptions SET end_date=NULL WHERE id=$1")
         .bind(&f.subscription)
         .execute(&f.pool)
@@ -406,7 +406,7 @@ async fn external_renewal_is_one_explicit_action_order_and_never_background_offs
     }
     let status = Renew::status(&f.pool, &f.subscription).await.unwrap();
     assert_eq!(status.state.as_deref(), Some("action_required"));
-    assert_eq!(f.wallet().await, 90.0);
+    assert_eq!(f.wallet().await, 9000);
     assert_eq!(f.count("orders").await, 2);
     assert_eq!(f.count("payments").await, 1);
     let order = status.order_id.unwrap();
@@ -436,7 +436,7 @@ async fn external_renewal_is_one_explicit_action_order_and_never_background_offs
         Some("paid")
     );
     assert_eq!(f.count("transactions").await, 2);
-    assert_eq!(f.wallet().await, 90.0);
+    assert_eq!(f.wallet().await, 9000);
     Reconcile::run_once_using(&f.pool, 10, &driver)
         .await
         .unwrap();
@@ -801,7 +801,7 @@ async fn background_queue_recovers_unknown_checkout_reuses_key_and_rejects_wrong
         .await
         .unwrap();
     let order = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO orders(id,owner,name,display_name,product_name,quantity,price,currency,\"user\",provider,plan_name,pricing_name) VALUES($1,$2,$1,'Membership','membership',1,10,'USD','buyer',$3,'premium','public')").bind(&order).bind(&f.owner).bind(&f.provider).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO orders(id,owner,name,display_name,product_name,quantity,price,currency,\"user\",provider,plan_name,pricing_name) VALUES($1,$2,$1,'Membership','membership',1,1000,'USD','buyer',$3,'premium','public')").bind(&order).bind(&f.owner).bind(&f.provider).execute(&f.pool).await.unwrap();
     sqlx::query("INSERT INTO order_benefits(order_id,kind,user_id,amount_cents,plan_id,pricing_id,period,role_id) VALUES($1,'plan',$2,1000,$3,$4,'monthly',$5)").bind(&order).bind(&f.user).bind(&f.plan).bind(&f.pricing).bind(&f.role).execute(&f.pool).await.unwrap();
     let lost = LoseCreate {
         inner: gateway.stripe(),
@@ -860,7 +860,7 @@ async fn background_queue_recovers_unknown_checkout_reuses_key_and_rejects_wrong
         .await
         .unwrap();
     assert_eq!(f.count("transactions").await, 1);
-    assert_eq!(f.wallet().await, 90.0);
+    assert_eq!(f.wallet().await, 9000);
     let error: Option<String> =
         sqlx::query_scalar("SELECT last_error FROM payment_reconcile_queue WHERE payment_id=$1")
             .bind(&payment)
@@ -891,7 +891,7 @@ async fn background_queue_recovers_unknown_checkout_reuses_key_and_rejects_wrong
         .unwrap(),
         0
     );
-    assert_eq!(f.wallet().await, 90.0);
+    assert_eq!(f.wallet().await, 9000);
     assert!(
         casdog::services::SubscriptionService::active_role_names(&f.pool, &f.owner, "renamed")
             .await
@@ -907,7 +907,7 @@ async fn background_queue_recovers_unknown_checkout_reuses_key_and_rejects_wrong
 async fn displayed_renewal_quote_cannot_authorize_a_concurrent_price_increase() {
     let f = Fixture::new().await;
     // Store displayed $10; an administrator changes the price before consent.
-    sqlx::query("UPDATE plans SET price_per_month=11 WHERE id=$1")
+    sqlx::query("UPDATE plans SET price_per_month=1100 WHERE id=$1")
         .bind(&f.plan)
         .execute(&f.pool)
         .await
@@ -945,7 +945,7 @@ async fn displayed_renewal_quote_cannot_authorize_a_concurrent_price_increase() 
     assert_eq!(data["data2"]["max_amount_cents"], 1100);
     f.due().await;
     Renew::run_once(&f.pool, 10).await.unwrap();
-    assert_eq!(f.wallet().await, 79.0);
+    assert_eq!(f.wallet().await, 7900);
     assert_eq!(f.count("transactions").await, 2);
     f.cleanup().await;
 }
@@ -969,7 +969,7 @@ async fn disabled_or_deleted_organization_blocks_new_debits_and_restores_same_du
         assert_eq!(blocked.state.as_deref(), Some("blocked"));
         assert!(blocked.last_error.unwrap().contains("organization"));
         assert!(blocked.order_id.is_none());
-        assert_eq!(f.wallet().await, 90.0);
+        assert_eq!(f.wallet().await, 9000);
         assert_eq!(f.count("orders").await, 1);
         assert_eq!(f.count("payments").await, 1);
         let work: String =
@@ -992,7 +992,7 @@ async fn disabled_or_deleted_organization_blocks_new_debits_and_restores_same_du
             .await
             .unwrap();
         Renew::run_once(&f.pool, 10).await.unwrap();
-        assert_eq!(f.wallet().await, 80.0);
+        assert_eq!(f.wallet().await, 8000);
         assert_eq!(f.count("orders").await, 2);
         assert_eq!(f.count("payments").await, 2);
         assert_eq!(

@@ -71,6 +71,9 @@ impl Writer for AppError {
                     "Checkout amounts and references are fixed; use the payment or cancellation flow to change its state.",
                 ),
             ),
+            AppError::Database(e) if e.as_database_error().is_some_and(|e|e.is_unique_violation()) => (
+                StatusCode::CONFLICT,ErrorResponse::new(409,"Record already exists")
+            ),
             AppError::Database(e) => {
                 tracing::error!("Database error: {:?}", e);
                 (

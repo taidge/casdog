@@ -90,6 +90,7 @@ impl From<Invitation> for InvitationResponse {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct VerifyInvitationRequest {
+    pub owner: String,
     pub code: String,
     pub application: Option<String>,
 }

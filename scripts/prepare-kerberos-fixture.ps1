@@ -1,5 +1,15 @@
-param([string]$OutputDirectory = (Join-Path $PSScriptRoot '../target/phase13/kerby'))
+param([string]$OutputDirectory)
 $ErrorActionPreference = 'Stop'
+if (-not $OutputDirectory) {
+    Push-Location (Join-Path $PSScriptRoot '..')
+    try {
+        $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot locate Cargo target directory' }
+        $OutputDirectory = Join-Path $metadata.target_directory 'phase13/kerby'
+    } finally {
+        Pop-Location
+    }
+}
 # Test-only Apache Kerby dependencies; never install a service or change the
 # machine Kerberos configuration. Maven Central supplies the published jars.
 $destination = [IO.Path]::GetFullPath($OutputDirectory)

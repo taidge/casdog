@@ -10,7 +10,6 @@ use std::{future::Future, sync::Once};
 
 use casdog::{
     config::AppConfig,
-    diesel_pool::{DieselPool, create_diesel_pool},
     models::User,
     services::{
         AuthService, PasswordService, UserService,
@@ -122,7 +121,6 @@ impl Handler for TestIdentity {
 #[derive(Clone)]
 struct Fixture {
     pg: PgPool,
-    diesel: DieselPool,
     auth: AuthService,
     owner: String,
     user_id: String,
@@ -142,7 +140,6 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
         let owner = format!("auth-test-{}", Uuid::new_v4().simple());
         let user_id = Uuid::new_v4().to_string();
         let hash = PasswordService::hash_password("old-password", "bcrypt", None).unwrap();
@@ -150,10 +147,9 @@ impl Fixture {
             .bind(Uuid::new_v4().to_string()).bind(&owner).execute(&pg).await.unwrap();
         sqlx::query("INSERT INTO users (id, owner, name, display_name, password_hash, password_type, password_salt) VALUES ($1, $2, 'alice', 'Alice', $3, 'bcrypt', 'legacy-salt')")
             .bind(&user_id).bind(&owner).bind(hash).execute(&pg).await.unwrap();
-        let auth = AuthService::new(UserService::new(diesel.clone())).with_pg_pool(pg.clone());
+        let auth = AuthService::new(UserService::new(pg.clone()));
         Self {
             pg,
-            diesel,
             auth,
             owner,
             user_id,
@@ -251,18 +247,14 @@ async fn login_requires_valid_enrolled_totp_before_token_issuance() {
             .execute(&f.pg)
             .await
             .unwrap();
-        let challenge = f
-            .auth
-            .login(&f.diesel, f.request(None, None))
-            .await
-            .unwrap();
+        let challenge = f.auth.login(f.request(None, None)).await.unwrap();
         assert_eq!(challenge.mfa_required, Some(true));
         assert!(challenge.token.is_empty());
         assert_eq!(challenge.expires_in, 0);
         assert!(challenge.mfa_types.unwrap().iter().any(|m| m == "app"));
         assert!(
             f.auth
-                .login(&f.diesel, f.request(Some("app"), Some("not-a-code")))
+                .login(f.request(Some("app"), Some("not-a-code")))
                 .await
                 .is_err()
         );
@@ -270,7 +262,7 @@ async fn login_requires_valid_enrolled_totp_before_token_issuance() {
         // Asking for the challenge again must not reset the failed second-factor count.
         assert!(
             f.auth
-                .login(&f.diesel, f.request(None, None))
+                .login(f.request(None, None))
                 .await
                 .unwrap()
                 .token
@@ -279,7 +271,7 @@ async fn login_requires_valid_enrolled_totp_before_token_issuance() {
         assert_eq!(f.failures().await, 1);
         let valid = f
             .auth
-            .login(&f.diesel, f.request(Some("app"), Some(&totp_code(&secret))))
+            .login(f.request(Some("app"), Some(&totp_code(&secret))))
             .await
             .unwrap();
         assert!(!valid.token.is_empty());
@@ -298,7 +290,7 @@ async fn repeated_invalid_mfa_locks_account_without_password_reset_bypass() {
         for failures in 1..=5 {
             assert!(
                 f.auth
-                    .login(&f.diesel, f.request(Some("app"), Some("invalid")))
+                    .login(f.request(Some("app"), Some("invalid")))
                     .await
                     .is_err()
             );
@@ -306,7 +298,7 @@ async fn repeated_invalid_mfa_locks_account_without_password_reset_bypass() {
         }
         assert!(
             f.auth
-                .login(&f.diesel, f.request(Some("app"), Some(&totp_code(&secret))))
+                .login(f.request(Some("app"), Some(&totp_code(&secret))))
                 .await
                 .is_err()
         );
@@ -409,14 +401,7 @@ async fn imported_bcrypt_password_change_updates_algorithm_metadata() {
         );
         let mut login = f.request(None, None);
         login.password = "new-password".into();
-        assert!(
-            !f.auth
-                .login(&f.diesel, login)
-                .await
-                .unwrap()
-                .token
-                .is_empty()
-        );
+        assert!(!f.auth.login(login).await.unwrap().token.is_empty());
     })
     .await;
 }
@@ -434,12 +419,12 @@ async fn email_mfa_codes_are_bound_to_account_expiry_and_single_use() {
                 .bind(Uuid::new_v4().to_string()).bind(&f.owner).bind(user_id).bind(code).bind(minutes as f64).execute(&f.pg).await.unwrap();
         }
         // Legacy generic verification rows cannot bypass a password-bound ceremony.
-        assert!(f.auth.login(&f.diesel,f.request(Some("email"),Some("123456"))).await.is_err());
-        assert!(f.auth.login(&f.diesel,f.request(Some("sms"),Some("123456"))).await.is_err());
+        assert!(f.auth.login(f.request(Some("email"),Some("123456"))).await.is_err());
+        assert!(f.auth.login(f.request(Some("sms"),Some("123456"))).await.is_err());
         let service=Service::new(Router::new()
             .push(Router::with_path("api/login").post(password_mfa::login))
             .push(Router::with_path("api/auth/password/session").post(password_mfa::consume_password_session)))
-            .hoop(salvo::affix_state::AffixList::new().inject(f.pg.clone()).inject(f.diesel.clone()));
+            .hoop(salvo::affix_state::AffixList::new().inject(f.pg.clone()));
         let mut begin=TestClient::post("http://localhost/api/login").add_header("Origin","http://127.0.0.1:8000",true)
             .json(&json!({"owner":f.owner,"name":"alice","password":"old-password"})).send(&service).await;
         assert_eq!(begin.status_code,Some(StatusCode::OK));
@@ -531,7 +516,7 @@ async fn mfa_http_enrollment_requires_proof_and_json_delete_removes_challenge() 
         );
         assert!(
             f.auth
-                .login(&f.diesel, f.request(None, None))
+                .login(f.request(None, None))
                 .await
                 .unwrap()
                 .token
@@ -544,11 +529,7 @@ async fn mfa_http_enrollment_requires_proof_and_json_delete_removes_challenge() 
         assert_eq!(deleted.status_code, Some(StatusCode::OK));
         assert!(!MfaService::is_mfa_enabled(&f.pg, &f.user_id).await.unwrap());
         assert!(!f.user().await.mfa_enabled);
-        let login = f
-            .auth
-            .login(&f.diesel, f.request(None, None))
-            .await
-            .unwrap();
+        let login = f.auth.login(f.request(None, None)).await.unwrap();
         assert!(!login.token.is_empty());
         assert_ne!(login.mfa_required, Some(true));
     })

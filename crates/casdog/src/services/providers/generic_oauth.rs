@@ -134,6 +134,8 @@ pub struct ResolvedOAuthEndpoints {
     pub signing_algorithms: Vec<String>,
     #[serde(default = "default_post")]
     pub client_auth: String,
+    #[serde(default)]
+    pub client_assertion_algorithm: Option<String>,
 }
 fn default_post() -> String {
     "client_secret_post".into()
@@ -148,6 +150,7 @@ pub fn configured_client_auth(provider: &Provider) -> AppResult<Option<&str>> {
         None => Ok(None),
         Some("POST" | "post" | "client_secret_post") => Ok(Some("client_secret_post")),
         Some("client_secret_basic") => Ok(Some("client_secret_basic")),
+        Some("private_key_jwt") => Ok(Some("private_key_jwt")),
         Some("none") => Ok(Some("none")),
         _ => Err(configuration_error()),
     }
@@ -186,6 +189,27 @@ fn loopback_url(url: &reqwest::Url) -> bool {
 pub fn validate_endpoint_configuration(provider: &Provider) -> AppResult<()> {
     let issuer = oidc_issuer(provider)?;
     let method = configured_client_auth(provider)?;
+    if method == Some("private_key_jwt") {
+        super::oidc_identity::validate_client_credential(
+            provider
+                .client_secret
+                .as_deref()
+                .ok_or_else(configuration_error)?,
+        )?;
+        if provider
+            .client_id
+            .as_deref()
+            .is_none_or(|v| v.is_empty() || v.len() > 2048 || v.chars().any(char::is_control))
+        {
+            return Err(configuration_error());
+        }
+    } else if provider
+        .client_secret
+        .as_deref()
+        .is_some_and(super::oidc_identity::contains_private_credential)
+    {
+        return Err(configuration_error());
+    }
     let auth = provider
         .custom_auth_url
         .as_deref()
@@ -281,7 +305,12 @@ pub async fn resolve_endpoints(
                 .collect::<AppResult<_>>()?,
         }
     } else {
-        vec!["client_secret_post", "client_secret_basic", "none"]
+        vec![
+            "client_secret_post",
+            "client_secret_basic",
+            "private_key_jwt",
+            "none",
+        ]
     };
     let client_auth = if let Some(configured) = configured_client_auth(provider)? {
         if !methods.contains(&configured) {
@@ -300,6 +329,30 @@ pub async fn resolve_endpoints(
     if client_auth != "none" && provider.client_secret.as_deref().is_none_or(str::is_empty) {
         return Err(configuration_error());
     }
+    let client_assertion_algorithm = if client_auth == "private_key_jwt" {
+        let algorithm = super::oidc_identity::validate_client_credential(
+            provider
+                .client_secret
+                .as_deref()
+                .ok_or_else(configuration_error)?,
+        )?;
+        if let Some(values) = document.get("token_endpoint_auth_signing_alg_values_supported") {
+            let values = values
+                .as_array()
+                .filter(|v| !v.is_empty() && v.len() <= 32)
+                .ok_or_else(failed)?;
+            if values.iter().any(|v| v.as_str().is_none())
+                || !values
+                    .iter()
+                    .any(|v| v.as_str() == Some(algorithm.as_str()))
+            {
+                return Err(failed());
+            }
+        }
+        Some(algorithm)
+    } else {
+        None
+    };
     let jwks_url = document
         .get("jwks_uri")
         .map(|v| {
@@ -356,6 +409,7 @@ pub async fn resolve_endpoints(
         jwks_url,
         signing_algorithms,
         client_auth,
+        client_assertion_algorithm,
         pkce_s256: document["code_challenge_methods_supported"]
             .as_array()
             .is_some_and(|v| v.iter().any(|v| v.as_str() == Some("S256")))
@@ -374,10 +428,23 @@ pub fn validate_resolved(provider: &Provider, resolved: &ResolvedOAuthEndpoints)
     }
     if !matches!(
         resolved.client_auth.as_str(),
-        "client_secret_basic" | "client_secret_post" | "none"
+        "client_secret_basic" | "client_secret_post" | "private_key_jwt" | "none"
     ) || configured_client_auth(provider)?.is_some_and(|v| v != resolved.client_auth)
         || (is_template(&resolved.token_url) && resolved.client_auth != "client_secret_post")
     {
+        return Err(failed());
+    }
+    if resolved.client_auth == "private_key_jwt" {
+        let algorithm = super::oidc_identity::validate_client_credential(
+            provider
+                .client_secret
+                .as_deref()
+                .ok_or_else(configuration_error)?,
+        )?;
+        if resolved.client_assertion_algorithm.as_deref() != Some(algorithm.as_str()) {
+            return Err(failed());
+        }
+    } else if resolved.client_assertion_algorithm.is_some() {
         return Err(failed());
     }
     if resolved.jwks_url.is_some()
@@ -560,6 +627,11 @@ impl GenericOAuthProvider {
         redirect_uri: &str,
         context: &OAuthExchangeContext,
     ) -> AppResult<OAuthToken> {
+        if self.client_auth != "private_key_jwt"
+            && super::oidc_identity::contains_private_credential(&self.client_secret)
+        {
+            return Err(configuration_error());
+        }
         validate_template(&self.token_url, true)?;
         if code.is_empty() || code.len() > 8192 {
             return Err(failed());
@@ -593,6 +665,15 @@ impl GenericOAuthProvider {
                 .map_err(|_| failed())?
         } else {
             let (url, client) = self.client(&self.token_url).await?;
+            let assertion = if self.client_auth == "private_key_jwt" {
+                Some(super::oidc_identity::client_assertion(
+                    &self.client_secret,
+                    &self.client_id,
+                    url.as_str(),
+                )?)
+            } else {
+                None
+            };
             let mut fields = vec![
                 ("code", code),
                 ("redirect_uri", redirect_uri),
@@ -603,6 +684,13 @@ impl GenericOAuthProvider {
             }
             if self.client_auth == "client_secret_post" {
                 fields.push(("client_secret", self.client_secret.as_str()))
+            }
+            if let Some(assertion) = &assertion {
+                fields.push((
+                    "client_assertion_type",
+                    "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                ));
+                fields.push(("client_assertion", assertion.as_str()));
             }
             if let Some(verifier) = &context.code_verifier {
                 fields.push(("code_verifier", verifier));
@@ -779,23 +867,6 @@ impl OAuthProviderTrait for GenericOAuthProvider {
             .append_pair("scope", scope);
         url.into()
     }
-    async fn exchange_code(&self, code: &str, redirect_uri: &str) -> AppResult<String> {
-        Ok(self
-            .exchange_token(code, redirect_uri, &OAuthExchangeContext::default())
-            .await?
-            .access_token)
-    }
-    async fn get_user_info(&self, access_token: &str) -> AppResult<ProviderUserInfo> {
-        self.user_info(
-            &OAuthToken {
-                access_token: access_token.to_owned(),
-                extra: serde_json::json!({"access_token":access_token}),
-            },
-            &OAuthExchangeContext::default(),
-            None,
-        )
-        .await
-    }
     async fn exchange_code_token(
         &self,
         code: &str,
@@ -804,28 +875,24 @@ impl OAuthProviderTrait for GenericOAuthProvider {
     ) -> AppResult<OAuthToken> {
         self.exchange_token(code, redirect, context).await
     }
-    async fn get_user_info_token(
-        &self,
-        token: &OAuthToken,
-        context: &OAuthExchangeContext,
-    ) -> AppResult<ProviderUserInfo> {
-        let identity = self.checked_identity(token, context).await?;
-        self.user_info(token, context, identity).await
-    }
     async fn verify_identity(
         &self,
         token: &OAuthToken,
         context: &OAuthExchangeContext,
-    ) -> AppResult<Option<Value>> {
-        self.checked_identity(token, context).await
+    ) -> AppResult<Option<super::oauth_provider::VerifiedIdentity>> {
+        Ok(self
+            .checked_identity(token, context)
+            .await?
+            .map(super::oauth_provider::VerifiedIdentity))
     }
     async fn get_user_info_verified(
         &self,
         token: &OAuthToken,
         context: &OAuthExchangeContext,
-        identity: Option<Value>,
+        identity: Option<super::oauth_provider::VerifiedIdentity>,
     ) -> AppResult<ProviderUserInfo> {
-        self.user_info(token, context, identity).await
+        self.user_info(token, context, identity.map(|claims| claims.0))
+            .await
     }
     fn provider_type(&self) -> &str {
         &self.provider_type_name

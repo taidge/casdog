@@ -3,7 +3,7 @@
 //! inferred from a previous successful payment or a legacy auto_renew flag.
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -26,7 +26,6 @@ pub struct RenewalConsent {
 
 #[derive(sqlx::FromRow)]
 struct Authorization {
-    subscription_id: String,
     owner: String,
     user_id: String,
     product_id: String,
@@ -58,22 +57,6 @@ struct Catalogue {
 fn conflict(message: &str) -> AppError {
     AppError::Conflict(message.into())
 }
-fn fingerprint(p: &Provider) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(
-            serde_json::to_vec(&serde_json::json!([
-                p.id,
-                p.provider_type,
-                p.client_id,
-                p.client_secret,
-                p.host
-            ]))
-            .expect("serializable provider identity")
-        )
-    )
-}
-
 impl SubscriptionRenewalService {
     /// Enabling is the beneficiary's own explicit consent. Administrators may
     /// stop renewals but cannot authorize spending another account's wallet.
@@ -151,7 +134,7 @@ impl SubscriptionRenewalService {
             }
 
             sqlx::query("INSERT INTO subscription_renewal_authorizations(subscription_id,owner,user_id,product_id,provider_id,provider_fingerprint,plan_id,pricing_id,role_id,period,currency,max_amount_cents,mode,enabled) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,true) ON CONFLICT(subscription_id) DO UPDATE SET owner=excluded.owner,user_id=excluded.user_id,product_id=excluded.product_id,provider_id=excluded.provider_id,provider_fingerprint=excluded.provider_fingerprint,plan_id=excluded.plan_id,pricing_id=excluded.pricing_id,role_id=excluded.role_id,period=excluded.period,currency=excluded.currency,max_amount_cents=excluded.max_amount_cents,mode=excluded.mode,enabled=true,authorized_at=NOW(),updated_at=NOW()")
-                .bind(id).bind(&sub.owner).bind(&sub.user_id).bind(product_id).bind(provider_id).bind(fingerprint(&catalog.provider)).bind(&sub.plan_id).bind(&sub.pricing_id).bind(&catalog.role_id).bind(&catalog.period).bind(&catalog.currency).bind(catalog.amount_cents).bind(catalog.mode).execute(&mut *tx).await?;
+                .bind(id).bind(&sub.owner).bind(&sub.user_id).bind(product_id).bind(provider_id).bind(super::PaymentFlowService::provider_fingerprint(&catalog.provider)).bind(&sub.plan_id).bind(&sub.pricing_id).bind(&catalog.role_id).bind(&catalog.period).bind(&catalog.currency).bind(catalog.amount_cents).bind(catalog.mode).execute(&mut *tx).await?;
             // Re-enable retries the same uncharged order, never creates another
             // order for this due date. Changed snapshots remain blocked.
             sqlx::query("UPDATE subscription_renewal_work SET next_attempt_at=NOW(),state=CASE WHEN state IN ('blocked','retry','canceled') THEN 'retry' ELSE state END,updated_at=NOW() WHERE subscription_id=$1 AND state IN ('blocked','retry','canceled')")
@@ -262,6 +245,7 @@ impl SubscriptionRenewalService {
             .clone()
             .unwrap_or_else(|| "USD".into())
             .to_ascii_uppercase();
+        super::money::check(&currency, amount_cents)?;
         if !plan
             .currency
             .as_deref()
@@ -309,7 +293,8 @@ impl SubscriptionRenewalService {
             || a.period != c.period
             || a.currency != c.currency
             || a.mode != c.mode
-            || a.provider_fingerprint != fingerprint(&c.provider)
+            || a.provider_fingerprint
+                != super::PaymentFlowService::provider_fingerprint(&c.provider)
             || c.amount_cents > a.max_amount_cents
         {
             return Err(conflict(
@@ -410,7 +395,7 @@ impl SubscriptionRenewalService {
         } else {
             let order_id = Uuid::new_v4().to_string();
             sqlx::query("INSERT INTO orders(id,owner,name,display_name,product_name,product_display_name,quantity,price,currency,state,\"user\",provider,plan_name,pricing_name,tag) VALUES($1,$2,$3,$4,$5,$4,1,$6,$7,'Created',$8,$9,$10,$11,'Subscription renewal')")
-                .bind(&order_id).bind(&sub.owner).bind(format!("renew-{id}")).bind(&c.product.display_name).bind(&c.product.name).bind(c.amount_cents as f64/100.0).bind(&c.currency).bind(&c.user.id).bind(&c.provider.id).bind(&c.plan.name).bind(&c.pricing.name).execute(&mut *tx).await?;
+                .bind(&order_id).bind(&sub.owner).bind(format!("renew-{id}")).bind(&c.product.display_name).bind(&c.product.name).bind(c.amount_cents).bind(&c.currency).bind(&c.user.id).bind(&c.provider.id).bind(&c.plan.name).bind(&c.pricing.name).execute(&mut *tx).await?;
             sqlx::query("INSERT INTO order_benefits(order_id,kind,user_id,amount_cents,plan_id,pricing_id,period,role_id) VALUES($1,'plan',$2,$3,$4,$5,$6,$7)").bind(&order_id).bind(&sub.user_id).bind(c.amount_cents).bind(&sub.plan_id).bind(&sub.pricing_id).bind(&c.period).bind(&c.role_id).execute(&mut *tx).await?;
             sqlx::query("UPDATE subscription_renewal_work SET order_id=$3,updated_at=NOW() WHERE id=$1 AND lease_token=$2").bind(id).bind(token).bind(&order_id).execute(&mut *tx).await?;
             order_id

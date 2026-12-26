@@ -798,22 +798,10 @@ fn api(pool: &PgPool, principal: Principal) -> Service {
             .hoop(identity)
             .hoop(casdog::hoops::AuthzFilter)
             .push(
-                Router::with_path("get-provider")
-                    .get(casdog::handlers::casdoor_compat::get_provider),
+                Router::with_path("providers")
+                    .get(casdog::handlers::provider::list_providers)
+                    .post(casdog::handlers::provider::create_provider),
             )
-            .push(
-                Router::with_path("get-providers")
-                    .get(casdog::handlers::casdoor_compat::get_providers),
-            )
-            .push(
-                Router::with_path("update-provider")
-                    .post(casdog::handlers::casdoor_compat::update_provider),
-            )
-            .push(
-                Router::with_path("add-provider")
-                    .post(casdog::handlers::casdoor_compat::add_provider),
-            )
-            .push(Router::with_path("providers").post(casdog::handlers::provider::create_provider))
             .push(
                 Router::with_path("providers/{id}")
                     .get(casdog::handlers::provider::get_provider)
@@ -969,7 +957,11 @@ async fn protected_file_authorization(pool: &PgPool, owner: &str) {
                 protected_request(&real, &path, Some(token), post)
                     .await
                     .status_code,
-                Some(StatusCode::FORBIDDEN)
+                Some(if post {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::FORBIDDEN
+                })
             );
         }
     }
@@ -1066,8 +1058,11 @@ async fn protected_file_authorization(pool: &PgPool, owner: &str) {
         )
         .await
         .status_code,
-        Some(StatusCode::OK)
+        Some(StatusCode::NO_CONTENT)
     );
+    casdog::services::storage_service::cleanup(pool)
+        .await
+        .unwrap();
     for id in [&buyer, &other, &tenant_admin, &global, &foreign] {
         sqlx::query("DELETE FROM users WHERE id=$1")
             .bind(id)
@@ -1099,6 +1094,7 @@ async fn normal_route(gcs: bool) {
     assert!(!text.contains(&STANDARD.encode(ACCOUNT_KEY)));
     assert!(!text.contains("fixture-secret"));
     let saved_response: Value = serde_json::from_str(&text).unwrap();
+    let provider_id = saved_response["id"].as_str().unwrap();
     assert_eq!(saved_response["bucket"], "assets");
     assert_eq!(
         serde_json::from_str::<Value>(saved_response["metadata"].as_str().unwrap()).unwrap(),
@@ -1106,8 +1102,8 @@ async fn normal_route(gcs: bool) {
     );
     sqlx::query("UPDATE providers SET client_secret2='secondary-fixture-secret' WHERE owner=$1 AND name='storage'").bind(&owner).execute(&pool).await.unwrap();
     for route in [
-        format!("get-provider?id={owner}/storage"),
-        format!("get-providers?owner={owner}"),
+        format!("providers/{provider_id}"),
+        format!("providers?owner={owner}"),
     ] {
         let mut response = TestClient::get(format!("http://localhost/api/{route}"))
             .send(&service)
@@ -1118,23 +1114,21 @@ async fn normal_route(gcs: bool) {
         let masked = if result["data"].is_array() {
             &result["data"][0]
         } else {
-            &result["data"]
+            &result
         };
-        assert_eq!(masked["clientSecret"], "***");
-        assert_eq!(masked["clientSecret2"], "***");
+        assert_eq!(masked["client_secret"], "***");
+        assert_eq!(masked["client_secret2"], "***");
         assert!(!result.to_string().contains(&secret));
         assert!(!result.to_string().contains("secondary-fixture-secret"));
     }
-    let mut response = TestClient::post(format!(
-        "http://localhost/api/update-provider?id={owner}/storage"
-    ))
-    .json(&json!({"owner":owner,"name":"storage","clientSecret":"***","clientSecret2":"***"}))
-    .send(&service)
-    .await;
+    let mut response = TestClient::put(format!("http://localhost/api/providers/{provider_id}"))
+        .json(&json!({"owner":owner,"name":"storage","client_secret":"***","client_secret2":"***"}))
+        .send(&service)
+        .await;
     let status = response.status_code;
     let result: Value = response.take_json().await.unwrap();
     assert_eq!(status, Some(StatusCode::OK), "{result}");
-    assert_eq!(result["object"]["clientSecret"], "***");
+    assert_eq!(result["client_secret"], "***");
     let retained: (String, String) = sqlx::query_as(
         "SELECT client_secret,client_secret2 FROM providers WHERE owner=$1 AND name='storage'",
     )
@@ -1153,11 +1147,11 @@ async fn normal_route(gcs: bool) {
             .await
             .unwrap();
     for (index, invalid) in [
-        json!({"owner":owner,"name":"storage","clientSecret":"invalid-key","displayName":"must-rollback-key"}),
-        json!({"owner":owner,"name":"storage","domain":"https://cdn.example.test/a/%2e%2e/escape","displayName":"must-rollback-path"}),
+        json!({"owner":owner,"name":"storage","client_secret":"invalid-key","display_name":"must-rollback-key"}),
+        json!({"owner":owner,"name":"storage","domain":"https://cdn.example.test/a/%2e%2e/escape","display_name":"must-rollback-path"}),
     ].into_iter().enumerate() {
-        let mut response = TestClient::post(format!(
-            "http://localhost/api/update-provider?id={owner}/storage"
+        let mut response = TestClient::put(format!(
+            "http://localhost/api/providers/{provider_id}"
         ))
         .json(&invalid)
         .send(&service)
@@ -1184,7 +1178,7 @@ async fn normal_route(gcs: bool) {
     let mut invalid_add = provider.clone();
     invalid_add["name"] = json!("invalid-legacy");
     invalid_add["client_secret"] = json!("invalid-key");
-    let mut response = TestClient::post("http://localhost/api/add-provider")
+    let mut response = TestClient::post("http://localhost/api/providers")
         .json(&invalid_add)
         .send(&service)
         .await;
@@ -1243,7 +1237,6 @@ async fn normal_route(gcs: bool) {
         &Url::parse(fresh["url"].as_str().unwrap()).unwrap(),
         gcs
     ));
-    let provider_id = saved_response["id"].as_str().unwrap();
     let mut response=TestClient::put(format!("http://localhost/api/providers/{provider_id}")).json(&json!({"domain":"https://cdn.current.example.test/new-prefix","path_prefix":"future-only"})).send(&service).await;
     let status = response.status_code;
     let updated: Value = response.take_json().await.unwrap();
@@ -1292,7 +1285,7 @@ async fn normal_route(gcs: bool) {
             .send(&foreign)
             .await
             .status_code,
-        Some(StatusCode::FORBIDDEN)
+        Some(StatusCode::NOT_FOUND)
     );
     // Even same-tenant admins cannot turn a provider into a private-network SSRF.
     let tenant = api(&pool, principal(&owner, false));
@@ -1332,22 +1325,36 @@ async fn normal_route(gcs: bool) {
             .send(&service)
             .await
             .status_code,
-        Some(StatusCode::INTERNAL_SERVER_ERROR)
+        Some(StatusCode::NO_CONTENT)
     );
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM resources WHERE owner=$1")
         .bind(&owner)
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count, 0);
+    casdog::services::storage_service::cleanup(&pool)
+        .await
+        .unwrap();
+    assert!(!f.state.objects.lock().unwrap().is_empty());
     f.state.fail.store(false, Ordering::SeqCst);
-    assert_eq!(
-        TestClient::post(format!("http://localhost/api/delete-resource/{id}"))
-            .send(&service)
+    sqlx::query(
+        "UPDATE managed_objects SET next_attempt_at=now() WHERE state!='live' AND owner=$1",
+    )
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    casdog::services::storage_service::cleanup(&pool)
+        .await
+        .unwrap();
+    let pending: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT state,last_error FROM managed_objects WHERE owner=$1")
+            .bind(&owner)
+            .fetch_all(&pool)
             .await
-            .status_code,
-        Some(StatusCode::OK)
-    );
+            .unwrap();
+    assert!(pending.is_empty(), "{pending:?}");
     assert!(f.state.objects.lock().unwrap().is_empty());
     protected_file_authorization(&pool, &owner).await;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM resources WHERE owner=$1")
@@ -1473,8 +1480,11 @@ async fn normal_route(gcs: bool) {
             .send(&service)
             .await
             .status_code,
-        Some(StatusCode::OK)
+        Some(StatusCode::NO_CONTENT)
     );
+    casdog::services::storage_service::cleanup(&pool)
+        .await
+        .unwrap();
     assert!(f.state.objects.lock().unwrap().is_empty());
     sqlx::query("DELETE FROM providers WHERE owner=$1")
         .bind(&owner)

@@ -1,6 +1,5 @@
 use casdog::{
     config::AppConfig,
-    diesel_pool::{DieselPool, create_diesel_pool},
     hoops::authz::Principal,
     models::{Application, User, UserResponse},
     services::{
@@ -19,7 +18,6 @@ use tokio::{
 struct Fixture {
     pool: PgPool,
     other: PgPool,
-    diesel: DieselPool,
     owner: String,
     app: Application,
     principal: Principal,
@@ -41,7 +39,6 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
         let owner = format!("device-{}", uuid::Uuid::new_v4().simple());
         let user = uuid::Uuid::new_v4().to_string();
         let id = uuid::Uuid::new_v4().to_string();
@@ -66,7 +63,7 @@ impl Fixture {
             .fetch_one(&pool)
             .await
             .unwrap();
-        let auth = AuthService::new(UserService::new(diesel.clone()));
+        let auth = AuthService::new(UserService::new(pool.clone()));
         let claims = auth.claims_for_user(&UserResponse::from(account));
         let bearer = auth.generate_token_from_claims(&claims).unwrap();
         let principal = Principal {
@@ -79,7 +76,6 @@ impl Fixture {
         Self {
             pool,
             other,
-            diesel,
             owner,
             app,
             principal,
@@ -152,15 +148,13 @@ async fn device_pending_poll_throttle_cancel_and_expiry_are_durable() {
     let proof = f.begin().await;
     let device = proof["device_code"].as_str().unwrap();
     assert_eq!(
-        service::poll_device(&f.other, &f.diesel, &f.app, device)
+        service::poll_device(&f.other, &f.app, device)
             .await
             .unwrap()["error"],
         "authorization_pending"
     );
     assert_eq!(
-        service::poll_device(&f.pool, &f.diesel, &f.app, device)
-            .await
-            .unwrap()["error"],
+        service::poll_device(&f.pool, &f.app, device).await.unwrap()["error"],
         "slow_down"
     );
     let saved: (String,String,i32)=sqlx::query_as("SELECT device_hash,cancel_hash,poll_interval FROM device_authorizations WHERE user_code=$1").bind(proof["user_code"].as_str().unwrap()).fetch_one(&f.pool).await.unwrap();
@@ -180,9 +174,7 @@ async fn device_pending_poll_throttle_cancel_and_expiry_are_durable() {
     .await
     .unwrap();
     assert_eq!(
-        service::poll_device(&f.pool, &f.diesel, &f.app, device)
-            .await
-            .unwrap()["error"],
+        service::poll_device(&f.pool, &f.app, device).await.unwrap()["error"],
         "access_denied"
     );
     let denied = f.begin().await;
@@ -197,27 +189,17 @@ async fn device_pending_poll_throttle_cancel_and_expiry_are_durable() {
     .await
     .unwrap();
     assert_eq!(
-        service::poll_device(
-            &f.other,
-            &f.diesel,
-            &f.app,
-            denied["device_code"].as_str().unwrap()
-        )
-        .await
-        .unwrap()["error"],
+        service::poll_device(&f.other, &f.app, denied["device_code"].as_str().unwrap())
+            .await
+            .unwrap()["error"],
         "access_denied"
     );
     let expired = f.begin().await;
     sqlx::query("UPDATE device_authorizations SET expires_at=clock_timestamp()-INTERVAL '1 second' WHERE device_hash=$1").bind(proof_hash(expired["device_code"].as_str().unwrap())).execute(&f.pool).await.unwrap();
     assert_eq!(
-        service::poll_device(
-            &f.pool,
-            &f.diesel,
-            &f.app,
-            expired["device_code"].as_str().unwrap()
-        )
-        .await
-        .unwrap()["error"],
+        service::poll_device(&f.pool, &f.app, expired["device_code"].as_str().unwrap())
+            .await
+            .unwrap()["error"],
         "expired_token"
     );
     f.cleanup().await;
@@ -230,8 +212,8 @@ async fn device_cross_instance_grant_and_browser_completion_are_consumed_once() 
     f.approve(&proof).await;
     let code = proof["device_code"].as_str().unwrap();
     let (a, b) = tokio::join!(
-        service::poll_device(&f.pool, &f.diesel, &f.app, code),
-        service::poll_device(&f.other, &f.diesel, &f.app, code)
+        service::poll_device(&f.pool, &f.app, code),
+        service::poll_device(&f.other, &f.app, code)
     );
     let replies = [a.unwrap(), b.unwrap()];
     let tokens: Vec<_> = replies
@@ -247,7 +229,7 @@ async fn device_cross_instance_grant_and_browser_completion_are_consumed_once() 
         1
     );
     let jwt = tokens[0]["access_token"].as_str().unwrap();
-    let auth = AuthService::new(UserService::new(f.diesel.clone()));
+    let auth = AuthService::new(UserService::new(f.pool.clone()));
     assert_eq!(auth.verify_token(jwt).unwrap().sub, f.principal.id);
     let completed = service::complete_device(&f.other, code).await.unwrap();
     assert_eq!(completed["token"], jwt);
@@ -273,14 +255,9 @@ async fn device_approval_enforces_tenant_client_and_enabled_grant() {
     let mut app = f.app.clone();
     app.id = uuid::Uuid::new_v4().to_string();
     assert!(
-        service::poll_device(
-            &f.pool,
-            &f.diesel,
-            &app,
-            proof["device_code"].as_str().unwrap()
-        )
-        .await
-        .is_err()
+        service::poll_device(&f.pool, &app, proof["device_code"].as_str().unwrap())
+            .await
+            .is_err()
     );
     app = f.app.clone();
     app.grant_types = Some(json!(["authorization_code"]));
@@ -296,14 +273,9 @@ async fn device_approval_enforces_tenant_client_and_enabled_grant() {
         .await
         .unwrap();
     assert!(
-        service::poll_device(
-            &f.other,
-            &f.diesel,
-            &f.app,
-            proof["device_code"].as_str().unwrap()
-        )
-        .await
-        .is_err()
+        service::poll_device(&f.other, &f.app, proof["device_code"].as_str().unwrap())
+            .await
+            .is_err()
     );
     f.cleanup().await;
 }
@@ -315,14 +287,9 @@ async fn device_approval_rechecks_selective_revocation_global_logout_and_passwor
     f.approve(&proof).await;
     sqlx::query("INSERT INTO revoked_session_tokens(token_hash,user_id,expires_at) VALUES($1,$2,clock_timestamp()+INTERVAL '1 hour')").bind(casdog::hoops::auth::session_fingerprint(&f.bearer)).bind(&f.principal.id).execute(&f.pool).await.unwrap();
     assert!(
-        service::poll_device(
-            &f.other,
-            &f.diesel,
-            &f.app,
-            proof["device_code"].as_str().unwrap()
-        )
-        .await
-        .is_err()
+        service::poll_device(&f.other, &f.app, proof["device_code"].as_str().unwrap())
+            .await
+            .is_err()
     );
     let other = f.begin().await;
     assert!(
@@ -352,14 +319,9 @@ async fn device_approval_rechecks_selective_revocation_global_logout_and_passwor
     .await
     .unwrap();
     assert!(
-        service::poll_device(
-            &f.other,
-            &f.diesel,
-            &f.app,
-            proof["device_code"].as_str().unwrap()
-        )
-        .await
-        .is_err()
+        service::poll_device(&f.other, &f.app, proof["device_code"].as_str().unwrap())
+            .await
+            .is_err()
     );
     sqlx::query("DELETE FROM user_session_epochs WHERE user_id=$1")
         .bind(&f.principal.id)
@@ -370,14 +332,9 @@ async fn device_approval_rechecks_selective_revocation_global_logout_and_passwor
     f.approve(&proof).await;
     sqlx::query("UPDATE users SET last_change_password_time=to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') WHERE id=$1").bind(&f.principal.id).execute(&f.pool).await.unwrap();
     assert!(
-        service::poll_device(
-            &f.other,
-            &f.diesel,
-            &f.app,
-            proof["device_code"].as_str().unwrap()
-        )
-        .await
-        .is_err()
+        service::poll_device(&f.other, &f.app, proof["device_code"].as_str().unwrap())
+            .await
+            .is_err()
     );
     f.cleanup().await;
 }
@@ -872,8 +829,8 @@ async fn ordinary_upload_download_delete_preserves_legacy_references_and_denies_
     let uploaded: Value = response.take_json().await.unwrap();
     assert_eq!(status, Some(StatusCode::OK), "{uploaded}");
     assert_eq!(uploaded["name"], "notes.txt");
-    let (id, object, internal_url): (String, String, String) =
-        sqlx::query_as("SELECT id,name,url FROM resources WHERE owner=$1")
+    let (id, object): (String, String) =
+        sqlx::query_as("SELECT id,name FROM resources WHERE owner=$1")
             .bind(&f.owner)
             .fetch_one(&f.pool)
             .await
@@ -895,7 +852,7 @@ async fn ordinary_upload_download_delete_preserves_legacy_references_and_denies_
     );
     assert_eq!(
         TestClient::post(&delete).send(&foreign).await.status_code,
-        Some(StatusCode::FORBIDDEN)
+        Some(StatusCode::NOT_FOUND)
     );
     assert!(object_path.exists());
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -922,10 +879,14 @@ async fn ordinary_upload_download_delete_preserves_legacy_references_and_denies_
             .unwrap()
             .contains("[workspace]")
     );
-    assert_eq!(
-        TestClient::post(&delete).send(&own).await.status_code,
-        Some(StatusCode::FORBIDDEN)
-    );
+    // A download failure must not change the registered cleanup target.
+    let registered: String =
+        sqlx::query_scalar("SELECT object_key FROM managed_objects WHERE id=$1 AND state='live'")
+            .bind(&id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(registered, object);
     sqlx::query("UPDATE providers SET bucket=$2 WHERE owner=$1 AND name='storage'")
         .bind(&f.owner)
         .bind(bucket.to_str().unwrap())
@@ -947,10 +908,7 @@ async fn ordinary_upload_download_delete_preserves_legacy_references_and_denies_
         TestClient::get(&download).send(&own).await.status_code,
         Some(StatusCode::FORBIDDEN)
     );
-    assert_eq!(
-        TestClient::post(&delete).send(&own).await.status_code,
-        Some(StatusCode::FORBIDDEN)
-    );
+    assert!(object_path.exists());
     sqlx::query("UPDATE resources SET provider='storage',name=file_name WHERE id=$1")
         .bind(&id)
         .execute(&f.pool)
@@ -969,25 +927,29 @@ async fn ordinary_upload_download_delete_preserves_legacy_references_and_denies_
         TestClient::get(&download).send(&own).await.status_code,
         Some(StatusCode::FORBIDDEN)
     );
+    // Unlink while the public URL is still wrong. Cleanup must use only
+    // the original registered location, never the URL on the resource.
     assert_eq!(
         TestClient::post(&delete).send(&own).await.status_code,
-        Some(StatusCode::FORBIDDEN)
+        Some(StatusCode::NO_CONTENT)
     );
+    assert!(object_path.exists());
+    let queued: String = sqlx::query_scalar(
+        "SELECT object_key FROM managed_objects WHERE id=$1 AND state='deleting'",
+    )
+    .bind(&id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, object);
+    casdog::services::storage_service::cleanup(&f.pool)
+        .await
+        .unwrap();
+    assert!(!object_path.exists());
     assert_eq!(
         tokio::fs::read(&outside).await.unwrap(),
         b"outside private data"
     );
-    sqlx::query("UPDATE resources SET url=$2 WHERE id=$1")
-        .bind(&id)
-        .bind(&internal_url)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        TestClient::post(&delete).send(&own).await.status_code,
-        Some(StatusCode::OK)
-    );
-    assert!(!object_path.exists());
     assert_eq!(
         TestClient::post(&delete).send(&own).await.status_code,
         Some(StatusCode::NOT_FOUND)
@@ -1110,8 +1072,11 @@ async fn implicit_local_upload_is_resolved_from_resource_owner_for_global_and_or
             .send(&own)
             .await
             .status_code,
-        Some(StatusCode::OK)
+        Some(StatusCode::NO_CONTENT)
     );
+    casdog::services::storage_service::cleanup(&f.pool)
+        .await
+        .unwrap();
     let file = root.join(key);
     assert!(!file.exists());
     let mut directory = file.parent().unwrap().to_path_buf();

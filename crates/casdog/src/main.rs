@@ -53,35 +53,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manager = RuntimePoolManager::new(&config.database.url, &pool).await?;
     manager.refresh().await?;
     drop(pool);
-    let refresh_manager = manager.clone();
-    tokio::spawn(async move {
-        let mut timer = tokio::time::interval(std::time::Duration::from_secs(5));
-        loop {
-            timer.tick().await;
-            if let Err(error) = refresh_manager.refresh().await {
-                tracing::error!(%error,"Runtime pool settings refresh failed; previous generation remains active");
-            }
-        }
-    });
-    for worker in 0..4 {
-        let worker_manager = manager.clone();
-        tokio::spawn(async move {
-            let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                timer.tick().await;
-                let generation = worker_manager.current();
-                let result=match worker {
-                    0=>SyncerExecutor::execute_all_due(&generation.sqlx).await.map(|_|()),
-                    1=>services::subscription_renewal_service::SubscriptionRenewalService::run_once(&generation.sqlx,100).await.map(|_|()),
-                    2=>services::payment_reconcile_scheduler::PaymentReconcileScheduler::run_once(&generation.sqlx,20).await.map(|_|()),
-                    _=>services::runtime_settings_service::RuntimeSettingsService::run_once(&generation.sqlx).await.map(|_|()),
-                };
-                if let Err(error) = result {
-                    tracing::error!(%error,worker,"Database worker failed");
-                }
-            }
-        });
+    let mut jobs = tokio::task::JoinSet::new();
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    for job in Job::ALL {
+        jobs.spawn(job.run(manager.clone(), shutdown.clone()));
     }
 
     let cors = Cors::new()
@@ -109,7 +84,107 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Swagger UI available at http://{}/swagger-ui/", addr);
 
     let acceptor = TcpListener::new(addr).bind().await;
-    Server::new(acceptor).serve(service).await;
+    let server = Server::new(acceptor);
+    let handle = server.handle();
+    let serving = server.serve(service);
+    tokio::pin!(serving);
+    let finished = tokio::select! {
+        _=&mut serving=>true,
+        _=shutdown_signal()=>false,
+        failure=jobs.join_next()=>{
+            tracing::error!(?failure,"Background job exited unexpectedly");
+            false
+        }
+    };
+    let _ = stop.send(true);
+    let grace = std::time::Duration::from_secs(30);
+    if !finished {
+        handle.stop_graceful(grace);
+        serving.await;
+    }
+    if tokio::time::timeout(grace, jobs.join_all()).await.is_err() {
+        tracing::warn!("Background work exceeded the shutdown deadline");
+    }
 
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut term) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Job {
+    Pool,
+    Directory,
+    Renewal,
+    Payments,
+    Retention,
+    Webhooks,
+    Storage,
+}
+impl Job {
+    const ALL: [Self; 7] = [
+        Self::Pool,
+        Self::Directory,
+        Self::Renewal,
+        Self::Payments,
+        Self::Retention,
+        Self::Webhooks,
+        Self::Storage,
+    ];
+    async fn run(
+        self,
+        manager: RuntimePoolManager,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let seconds = match self {
+            Self::Pool | Self::Webhooks | Self::Storage => 5,
+            _ => 60,
+        };
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(seconds));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {biased;_=shutdown.changed()=>break,_=timer.tick()=>{}}
+            let generation = manager.current();
+            let pool = &generation.sqlx;
+            let result = match self {
+                Self::Pool => manager.refresh().await,
+                Self::Directory => SyncerExecutor::execute_all_due(pool).await.map(|_| ()),
+                Self::Renewal => {
+                    services::subscription_renewal_service::SubscriptionRenewalService::run_once(
+                        pool, 100,
+                    )
+                    .await
+                    .map(|_| ())
+                }
+                Self::Payments => {
+                    services::payment_reconcile_scheduler::PaymentReconcileScheduler::run_once(
+                        pool, 20,
+                    )
+                    .await
+                    .map(|_| ())
+                }
+                Self::Storage => services::storage_service::cleanup(pool).await,
+                Self::Webhooks => services::WebhookExecutor::run_once(pool).await.map(|_| ()),
+                Self::Retention => {
+                    services::runtime_settings_service::RuntimeSettingsService::run_once(pool)
+                        .await
+                        .map(|_| ())
+                }
+            };
+            if let Err(error) = result {
+                tracing::error!(%error,job=?self,"Background job failed");
+            }
+        }
+    }
 }

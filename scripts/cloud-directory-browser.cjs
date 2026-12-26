@@ -1,3 +1,4 @@
+const {allUsers}=require('./browser-scenarios.cjs');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const crypto = require('node:crypto');
@@ -97,8 +98,8 @@ async function checkCloudDirectories({ page, navigate, fill, api, admin, checks,
     await page.getByText('Synchronization completed.', { exact: false }).waitFor();
   };
   const user = async sourceId => {
-    const users = await api('GET', `/api/users?owner=${owner}&page_size=1000`, undefined, token);
-    const matches = users.data.filter(value => value.external_id === sourceId);
+    const users = await allUsers(api,owner,token);
+    const matches = users.filter(value => value.external_id === sourceId);
     assert.equal(matches.length, 1, `Expected one tenant-owned immutable directory identity ${sourceId}`);
     return matches[0];
   };

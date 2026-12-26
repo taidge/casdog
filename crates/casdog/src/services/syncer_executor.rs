@@ -83,6 +83,13 @@ struct PendingOperation {
 }
 
 pub struct SyncerExecutor;
+type PreparedRow = (Value, Map<String, Value>, SyncedUserRecord);
+struct Directory {
+    columns: Vec<TableColumn>,
+    prepared: Vec<PreparedRow>,
+    affiliations: HashMap<i32, String>,
+    mysql: Option<super::syncer_mysql::Snapshot>,
+}
 
 impl SyncerExecutor {
     pub async fn execute_syncer(pool: &PgPool, syncer_id: &str) -> AppResult<SyncRunResult> {
@@ -92,17 +99,19 @@ impl SyncerExecutor {
     async fn execute(pool: &PgPool, syncer_id: &str, scheduled: bool) -> AppResult<SyncRunResult> {
         let token = Uuid::new_v4().to_string();
         let mut claim = pool.begin().await?;
-        let row: Option<(bool, String)> = sqlx::query_as(
-            "SELECT is_enabled,organization FROM syncers WHERE id=$1 FOR UPDATE SKIP LOCKED",
-        )
-        .bind(syncer_id)
-        .fetch_optional(&mut *claim)
-        .await?;
-        let Some((enabled, org)) = row else {
+        let row: Option<Syncer> =
+            sqlx::query_as("SELECT * FROM syncers WHERE id=$1 FOR UPDATE SKIP LOCKED")
+                .bind(syncer_id)
+                .fetch_optional(&mut *claim)
+                .await?;
+        let Some(claimed_config) = row else {
             return Err(AppError::Conflict(
                 "Syncer is running or unavailable".into(),
             ));
         };
+        let enabled = claimed_config.is_enabled;
+        let org = &claimed_config.organization;
+        let staged = claimed_config.source()?.staged();
         if !enabled {
             return Err(AppError::Validation("Syncer is disabled".into()));
         }
@@ -134,6 +143,11 @@ impl SyncerExecutor {
                 .execute(&mut *tx)
                 .await?;
             let syncer = SyncerService::get_run_conn(&mut tx, syncer_id).await?;
+            if syncer != claimed_config {
+                return Err(AppError::Conflict(
+                    "Syncer changed before collection".into(),
+                ));
+            }
             let owned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM syncer_runtime_state WHERE syncer_id=$1 AND lease_token=$2 AND lease_until>clock_timestamp())")
                 .bind(syncer_id).bind(&token).fetch_one(&mut *tx).await?;
             if !owned || !syncer.is_enabled {
@@ -144,18 +158,47 @@ impl SyncerExecutor {
             SyncerService::validate(&mut tx, &syncer).await?;
             sqlx::query("SELECT name FROM organizations WHERE name=$1 AND NOT is_deleted AND NOT disable_signin FOR SHARE")
                 .bind(&syncer.organization).fetch_optional(&mut *tx).await?.ok_or_else(||AppError::Validation("Syncer organization is unavailable".into()))?;
-            let mut run = match syncer.syncer_type.as_str() {
-                "Database" | "Keycloak" => Self::execute_database_sync(&mut tx, &syncer).await?,
-                "LDAP" | "Active Directory" => Self::execute_ldap_sync(&mut tx, &syncer).await?,
-                "SCIM" => Self::execute_scim_sync(&mut tx, &syncer).await?,
-                "Azure AD" | "Google Workspace" => {
-                    Self::execute_cloud_sync(&mut tx, &syncer).await?
+            tx.commit().await?;
+            use crate::models::syncer::Source;
+            let directory = match syncer.source()? {
+                Source::Postgres | Source::Keycloak => {
+                    Self::execute_database_sync(pool, &syncer).await?
                 }
-                _ => return Err(AppError::Validation("Unsupported syncer type".into())),
+                Source::MySql => Self::execute_mysql_sync(pool, &syncer).await?,
+                Source::Ldap | Source::ActiveDirectory => Self::execute_ldap_sync(&syncer).await?,
+                Source::Scim => Self::execute_scim_sync(&syncer).await?,
+                _ => {
+                    return Err(AppError::Conflict(
+                        "Source changed before collection".into(),
+                    ));
+                }
             };
-            if !matches!(syncer.syncer_type.as_str(), "Azure AD" | "Google Workspace") {
-                super::syncer_cloud::CloudSource::detach(&mut tx, &syncer).await?;
+            let mut tx = pool.begin().await?;
+            sqlx::query("SET LOCAL statement_timeout='30s'")
+                .execute(&mut *tx)
+                .await?;
+            let saved = SyncerService::get_run_conn(&mut tx, syncer_id).await?;
+            if saved != syncer {
+                return Err(AppError::Conflict(
+                    "Directory edited during collection".into(),
+                ));
             }
+            sqlx::query("SELECT name FROM organizations WHERE name=$1 AND NOT is_deleted AND NOT disable_signin FOR SHARE")
+                .bind(&syncer.organization).fetch_optional(&mut *tx).await?.ok_or_else(||AppError::Validation("Syncer organization is unavailable".into()))?;
+            Self::check_lease(&mut tx, syncer_id, &token).await?;
+            let mut run = Self::reconcile_rows(
+                &mut tx,
+                &syncer,
+                &directory.columns,
+                directory.prepared,
+                &directory.affiliations,
+            )
+            .await?;
+            super::syncer_cloud::CloudSource::detach(&mut tx, &syncer).await?;
+            if let Some(snapshot) = directory.mysql {
+                snapshot.final_guard(&mut tx, &syncer).await?;
+            }
+            Self::check_lease(&mut tx, syncer_id, &token).await?;
             tx.commit().await?;
             exported += Self::flush_operations(pool, syncer_id, &token).await?;
             run.records_exported = exported;
@@ -178,11 +221,24 @@ impl SyncerExecutor {
             );
             Ok::<_, AppError>(run)
         };
-        let result = match time::timeout(Duration::from_secs(60), work).await {
-            Ok(result) => result,
-            Err(_) => Err(AppError::Internal(
-                "Syncer run exceeded its 60 second execution limit; durable writes remain queued for retry".into(),
-            )),
+        let result = if staged {
+            match SyncerService::get_by_id_internal(pool, syncer_id).await {
+                Ok(s) if s == claimed_config => {
+                    match super::syncer_cloud_stage::execute(pool, s, &token).await {
+                        Ok(run) => return Ok(run), // Published and finished in the same transaction.
+                        Err(error) => Err(error),
+                    }
+                }
+                Ok(_) => Err(AppError::Conflict(
+                    "Cloud source changed before collection".into(),
+                )),
+                Err(error) => Err(error),
+            }
+        } else {
+            match time::timeout(Duration::from_secs(60), work).await {
+                Ok(result) => result,
+                Err(_) => Err(AppError::Internal("Syncer run exceeded its 60 second execution limit; durable writes remain queued for retry".into())),
+            }
         };
         let success = result.as_ref().is_ok_and(|r| r.success);
         let mut error = result.as_ref().err().map(|error| match error {
@@ -202,31 +258,58 @@ impl SyncerExecutor {
             .bind(syncer_id)
             .execute(&mut *finish)
             .await?;
-        let updated=sqlx::query("UPDATE syncer_runtime_state r SET lease_token=NULL,lease_until=NULL,last_finished_at=clock_timestamp(),last_success_at=CASE WHEN $3 THEN clock_timestamp() ELSE last_success_at END,consecutive_failures=CASE WHEN $3 THEN 0 ELSE LEAST(consecutive_failures+1,20) END,last_error=$4,next_run_at=clock_timestamp()+make_interval(secs=>CASE WHEN $3 AND r.change_generation>r.claimed_generation THEN 0 WHEN $3 THEN s.sync_interval*60 ELSE LEAST(300,5*(1<<LEAST(r.consecutive_failures,6))) END) FROM syncers s WHERE r.syncer_id=s.id AND r.syncer_id=$1 AND r.lease_token=$2")
-            .bind(syncer_id).bind(&token).bind(success).bind(&error).execute(&mut *finish).await?.rows_affected();
-        if updated == 1 {
-            sqlx::query("UPDATE syncers SET error_text=$2 WHERE id=$1")
-                .bind(syncer_id)
-                .bind(&error)
-                .execute(&mut *finish)
-                .await?;
-        }
+        Self::complete(
+            &mut finish,
+            syncer_id,
+            &token,
+            success,
+            error.as_deref(),
+            false,
+        )
+        .await?;
         finish.commit().await?;
         result
             .map_err(|_| AppError::Internal(error.unwrap_or_else(|| "Syncer import failed".into())))
     }
 
     pub async fn execute_all_due(pool: &PgPool) -> AppResult<HashMap<String, SyncRunResult>> {
-        let ids:Vec<String>=sqlx::query_scalar("SELECT s.id FROM syncers s LEFT JOIN syncer_runtime_state r ON r.syncer_id=s.id JOIN organizations o ON o.name=s.organization AND NOT o.is_deleted AND NOT o.disable_signin WHERE s.is_enabled AND (r.next_run_at IS NULL OR r.next_run_at<=clock_timestamp()) AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp()) ORDER BY COALESCE(r.next_run_at,s.created_at) LIMIT 100")
+        super::syncer_cloud_stage::CloudStage::cleanup(pool).await?;
+        let mut due:Vec<(String,String,i64)>=sqlx::query_as("SELECT s.id,s.organization,EXTRACT(epoch FROM clock_timestamp()-coalesce(r.next_run_at,s.created_at))::bigint FROM syncers s LEFT JOIN syncer_runtime_state r ON r.syncer_id=s.id JOIN organizations o ON o.name=s.organization AND NOT o.is_deleted AND NOT o.disable_signin WHERE s.is_enabled AND (r.next_run_at IS NULL OR r.next_run_at<=clock_timestamp()) AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp()) ORDER BY row_number() OVER (PARTITION BY s.organization ORDER BY COALESCE(r.next_run_at,s.created_at),s.id),COALESCE(r.next_run_at,s.created_at),s.id LIMIT 100")
             .fetch_all(pool).await?;
         let mut results = HashMap::new();
-        for id in ids {
-            match Self::execute(pool, &id, true).await {
+        let mut workers = tokio::task::JoinSet::new();
+        let mut active = std::collections::HashSet::new();
+        let mut failures = 0usize;
+        loop {
+            while workers.len() < 4 {
+                let Some(index) = due
+                    .iter()
+                    .position(|(_, tenant, _)| !active.contains(tenant))
+                else {
+                    break;
+                };
+                let (id, tenant, lag) = due.remove(index);
+                tracing::debug!(syncer=%id,lag_seconds=lag,"Dispatching due sync");
+                active.insert(tenant.clone());
+                let pool = pool.clone();
+                workers.spawn(async move {
+                    let result = Self::execute(&pool, &id, true).await;
+                    (id, tenant, result)
+                });
+            }
+            let Some(done) = workers.join_next().await else {
+                break;
+            };
+            let (id, tenant, result) = done.map_err(|e| AppError::Internal(e.to_string()))?;
+            active.remove(&tenant);
+            match result {
                 Ok(run) => {
+                    failures += usize::from(!run.success);
                     results.insert(id, run);
                 }
                 Err(AppError::Conflict(_)) => {}
                 Err(error) => {
+                    failures += 1;
                     results.insert(
                         id.clone(),
                         SyncRunResult {
@@ -240,43 +323,71 @@ impl SyncerExecutor {
                 }
             }
         }
+        if failures > 0 {
+            tracing::warn!(failures, "Scheduled sync failures");
+        }
         Ok(results)
     }
 
-    pub async fn start_scheduler(pool: PgPool, check_interval: Duration) {
-        tracing::info!(
-            interval_secs = check_interval.as_secs(),
-            "Syncer scheduler started"
-        );
-
-        let mut interval = time::interval(check_interval);
-
-        loop {
-            interval.tick().await;
-
-            match Self::execute_all_due(&pool).await {
-                Ok(results) if !results.is_empty() => {
-                    let succeeded = results.values().filter(|result| result.success).count();
-                    let failed = results.len() - succeeded;
-                    tracing::info!(
-                        total = results.len(),
-                        succeeded,
-                        failed,
-                        "Syncer scheduler run complete"
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::error!(error = %err, "Syncer scheduler failed to execute due syncers");
-                }
-            }
+    async fn check_lease(conn: &mut PgConnection, id: &str, token: &str) -> AppResult<()> {
+        sqlx::query("SELECT 1 FROM syncer_runtime_state WHERE syncer_id=$1 AND lease_token=$2 AND lease_until>clock_timestamp()")
+            .bind(id).bind(token).fetch_optional(conn).await?.ok_or_else(||AppError::Conflict("Directory lease lost".into()))?;
+        Ok(())
+    }
+    pub(super) async fn complete(
+        conn: &mut PgConnection,
+        syncer_id: &str,
+        token: &str,
+        success: bool,
+        error: Option<&str>,
+        require_live: bool,
+    ) -> AppResult<()> {
+        let updated=sqlx::query("UPDATE syncer_runtime_state r SET lease_token=NULL,lease_until=NULL,last_finished_at=clock_timestamp(),last_success_at=CASE WHEN $3 THEN clock_timestamp() ELSE last_success_at END,consecutive_failures=CASE WHEN $3 THEN 0 ELSE LEAST(consecutive_failures+1,20) END,last_error=$4,next_run_at=clock_timestamp()+make_interval(secs=>CASE WHEN r.change_generation>r.claimed_generation THEN 0 WHEN $3 THEN s.sync_interval*60 ELSE LEAST(300,5*(1<<LEAST(r.consecutive_failures,6))) END) FROM syncers s WHERE r.syncer_id=s.id AND r.syncer_id=$1 AND r.lease_token=$2 AND (NOT $5 OR r.lease_until>clock_timestamp())")
+            .bind(syncer_id).bind(token).bind(success).bind(error).bind(require_live).execute(&mut *conn).await?.rows_affected();
+        if updated == 1 {
+            sqlx::query("UPDATE syncers SET error_text=$2 WHERE id=$1")
+                .bind(syncer_id)
+                .bind(&error)
+                .execute(&mut *conn)
+                .await?;
+        } else {
+            return Err(AppError::Conflict(
+                "Syncer lease lost before completion".into(),
+            ));
         }
+        Ok(())
     }
 
-    async fn execute_database_sync(
-        conn: &mut PgConnection,
+    fn prepare_row(
         syncer: &Syncer,
-    ) -> AppResult<SyncRunResult> {
+        columns: &[TableColumn],
+        row: Map<String, Value>,
+        affiliations: &HashMap<i32, String>,
+        seen: &mut std::collections::HashSet<String>,
+    ) -> AppResult<PreparedRow> {
+        let mut user = Self::map_database_row(syncer, columns, &row)?;
+        if !seen.insert(user.source_key.clone()) {
+            return Err(AppError::Validation(
+                "Duplicate primary key in syncer source".into(),
+            ));
+        }
+        if syncer
+            .affiliation_table
+            .as_deref()
+            .is_some_and(|t| !t.is_empty())
+            && matches!(
+                syncer.source()?,
+                crate::models::Source::Postgres
+                    | crate::models::Source::Keycloak
+                    | crate::models::Source::MySql
+            )
+        {
+            Self::resolve_affiliation(&mut user, affiliations)?;
+        }
+        Ok((Self::source_projection(syncer, columns, &row)?, row, user))
+    }
+
+    async fn execute_database_sync(pool: &PgPool, syncer: &Syncer) -> AppResult<Directory> {
         let external_pool = Self::connect_external_postgres(syncer).await?;
         let table = syncer
             .table_name
@@ -285,7 +396,7 @@ impl SyncerExecutor {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| AppError::Validation("Syncer table is required".to_string()))?;
         let columns = Self::parse_table_columns(syncer)?;
-        Self::reject_iam_database(conn, &external_pool).await?;
+        Self::reject_iam_database(pool, &external_pool).await?;
         if !syncer.is_read_only {
             Self::validate_writable_table(&external_pool, table, &columns).await?;
         }
@@ -298,19 +409,8 @@ impl SyncerExecutor {
         let mut prepared = Vec::new();
 
         for row in rows {
-            let mut user = Self::map_database_row(syncer, &columns, &row)?;
-            if syncer
-                .affiliation_table
-                .as_ref()
-                .is_some_and(|v| !v.is_empty())
-            {
-                Self::resolve_affiliation(&mut user, &affiliations)?;
-            }
-            if !seen.insert(user.source_key.clone()) {
-                return Err(AppError::Validation(
-                    "Duplicate primary key in syncer source".into(),
-                ));
-            }
+            let (mut projection, row, mut user) =
+                Self::prepare_row(syncer, &columns, row, &affiliations, &mut seen)?;
             if syncer.syncer_type == "Keycloak" {
                 let fingerprint =
                     Self::enrich_keycloak_user(&mut snapshot, syncer, &row, &mut user).await?;
@@ -326,7 +426,6 @@ impl SyncerExecutor {
                     })?;
                 }
             }
-            let mut projection = Self::source_projection(syncer, &columns, &row)?;
             if let Some(value) = &user.credential_source {
                 projection["_keycloakCredential"] = Value::String(value.clone());
             }
@@ -334,13 +433,37 @@ impl SyncerExecutor {
         }
         snapshot.commit().await?;
         external_pool.close().await;
-        Self::reconcile_rows(conn, syncer, &columns, prepared, &affiliations).await
+        Ok(Directory {
+            columns,
+            prepared,
+            affiliations,
+            mysql: None,
+        })
     }
 
-    async fn execute_ldap_sync(
-        conn: &mut PgConnection,
-        syncer: &Syncer,
-    ) -> AppResult<SyncRunResult> {
+    async fn execute_mysql_sync(pool: &PgPool, syncer: &Syncer) -> AppResult<Directory> {
+        let columns = Self::parse_table_columns(syncer)?;
+        let mut snapshot = super::syncer_mysql::snapshot(pool, syncer, &columns).await?;
+        let mut prepared = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in std::mem::take(&mut snapshot.rows) {
+            prepared.push(Self::prepare_row(
+                syncer,
+                &columns,
+                row,
+                &snapshot.affiliations,
+                &mut seen,
+            )?);
+        }
+        Ok(Directory {
+            columns,
+            prepared,
+            affiliations: std::mem::take(&mut snapshot.affiliations),
+            mysql: Some(snapshot),
+        })
+    }
+
+    async fn execute_ldap_sync(syncer: &Syncer) -> AppResult<Directory> {
         if !syncer.is_read_only {
             return Err(AppError::Validation(
                 "LDAP writeback is unsupported; enable read-only synchronization".into(),
@@ -618,20 +741,20 @@ impl SyncerExecutor {
                     row.insert("displayName".into(), value);
                 }
             }
-            let record = Self::map_database_row(syncer, &columns, &row)?;
-            if !seen.insert(record.source_key.clone()) {
-                return Err(AppError::Validation(
-                    "Duplicate primary key in LDAP source".into(),
-                ));
-            }
-            prepared.push((
-                Self::source_projection(syncer, &columns, &row)?,
+            prepared.push(Self::prepare_row(
+                syncer,
+                &columns,
                 row,
-                record,
-            ));
+                &HashMap::new(),
+                &mut seen,
+            )?);
         }
-
-        Self::reconcile_rows(conn, syncer, &columns, prepared, &HashMap::new()).await
+        Ok(Directory {
+            columns,
+            prepared,
+            affiliations: HashMap::new(),
+            mysql: None,
+        })
     }
 
     fn ldap_page_control(bytes: &[u8]) -> AppResult<(u32, Vec<u8>)> {
@@ -675,10 +798,7 @@ impl SyncerExecutor {
         Ok((estimate, cookie.to_vec()))
     }
 
-    async fn execute_scim_sync(
-        conn: &mut PgConnection,
-        syncer: &Syncer,
-    ) -> AppResult<SyncRunResult> {
+    async fn execute_scim_sync(syncer: &Syncer) -> AppResult<Directory> {
         use crate::services::syncer_scim::ScimSource;
         ScimSource::validate(syncer)?;
         let columns = ScimSource::columns(syncer)?;
@@ -686,39 +806,42 @@ impl SyncerExecutor {
         let mut prepared = Vec::with_capacity(rows.len());
         let mut seen = std::collections::HashSet::new();
         for row in rows {
-            let incoming = Self::map_database_row(syncer, &columns, &row)?;
-            if !seen.insert(incoming.source_key.clone()) {
-                return Err(AppError::Validation(
-                    "Duplicate SCIM source identity".into(),
-                ));
-            }
-            prepared.push((
-                Self::source_projection(syncer, &columns, &row)?,
+            prepared.push(Self::prepare_row(
+                syncer,
+                &columns,
                 row,
-                incoming,
-            ));
+                &HashMap::new(),
+                &mut seen,
+            )?);
         }
-        Self::reconcile_rows(conn, syncer, &columns, prepared, &HashMap::new()).await
+        Ok(Directory {
+            columns,
+            prepared,
+            affiliations: HashMap::new(),
+            mysql: None,
+        })
     }
 
-    async fn execute_cloud_sync(
+    pub(crate) async fn apply_cloud_snapshot(
         conn: &mut PgConnection,
         syncer: &Syncer,
+        snapshot: &super::syncer_cloud::CloudSnapshot,
     ) -> AppResult<SyncRunResult> {
         use super::syncer_cloud::CloudSource;
         let columns = CloudSource::columns(syncer)?;
-        let snapshot = CloudSource::snapshot(conn, syncer).await?;
         let mut prepared = Vec::with_capacity(snapshot.rows.len());
+        let mut seen = std::collections::HashSet::new();
         for row in &snapshot.rows {
-            let incoming = Self::map_database_row(syncer, &columns, row)?;
-            prepared.push((
-                Self::source_projection(syncer, &columns, row)?,
+            prepared.push(Self::prepare_row(
+                syncer,
+                &columns,
                 row.clone(),
-                incoming,
-            ));
+                &HashMap::new(),
+                &mut seen,
+            )?);
         }
         let run = Self::reconcile_rows(conn, syncer, &columns, prepared, &HashMap::new()).await?;
-        CloudSource::apply_groups(conn, syncer, &snapshot).await?;
+        CloudSource::apply_groups(conn, syncer, snapshot).await?;
         let binding = super::syncer_network_service::network_binding_conn(conn, syncer).await?;
         if snapshot.used_binding != binding {
             return Err(AppError::Authorization(
@@ -1003,7 +1126,7 @@ impl SyncerExecutor {
 
     pub(crate) fn validate_columns(syncer: &Syncer) -> AppResult<()> {
         if !syncer.is_read_only && syncer.syncer_type != "Database" {
-            return Err(AppError::Validation("Writeback is supported only for PostgreSQL Database syncers; LDAP and Keycloak require read-only mode".into()));
+            return Err(AppError::Validation("Writeback is supported only for Database syncers; LDAP and Keycloak require read-only mode".into()));
         }
         let columns = Self::parse_table_columns(syncer)?;
         if columns.iter().filter(|column| column.is_key).count() != 1 {
@@ -2060,6 +2183,7 @@ impl SyncerExecutor {
         }
         // Only an entirely successful, bounded source read reaches here. A
         // missing key never causes an unrelated username match or a hard delete.
+        let mut missing = Vec::new();
         for (key, link) in &links {
             if seen.contains(key) || link.disabled_by_sync {
                 continue;
@@ -2110,13 +2234,17 @@ impl SyncerExecutor {
                 .await?;
                 continue;
             }
-            let changed:Option<chrono::DateTime<chrono::Utc>>=sqlx::query_scalar("UPDATE users u SET is_forbidden=TRUE,updated_at=clock_timestamp() WHERE id=$1 AND owner=$2 AND NOT is_deleted AND NOT is_admin AND NOT is_forbidden AND NOT EXISTS(SELECT 1 FROM syncer_user_links l WHERE l.user_id=u.id AND l.syncer_id<>$3) RETURNING updated_at")
-                .bind(&link.user_id).bind(&syncer.organization).bind(&syncer.id).fetch_optional(&mut *conn).await?;
-            if let Some(version) = changed {
-                sqlx::query("UPDATE syncer_user_links SET disabled_by_sync=TRUE,disabled_user_updated_at=$3,conflict_state=NULL,conflict_at=NULL WHERE syncer_id=$1 AND source_key=$2")
-                    .bind(&syncer.id).bind(key).bind(version).execute(&mut *conn).await?;
-                run.records_forbidden += 1;
-            }
+            missing.push(link.user_id.as_str());
+        }
+        if !missing.is_empty() {
+            run.records_forbidden+=sqlx::query("WITH disabled AS (
+                UPDATE users u SET is_forbidden=TRUE,updated_at=clock_timestamp()
+                WHERE id=ANY($1) AND owner=$2 AND NOT is_deleted AND NOT is_admin AND NOT is_forbidden
+                AND NOT EXISTS(SELECT 1 FROM syncer_user_links l WHERE l.user_id=u.id AND l.syncer_id<>$3)
+                RETURNING id,updated_at
+            ) UPDATE syncer_user_links l SET disabled_by_sync=TRUE, disabled_user_updated_at=d.updated_at,
+            conflict_state=NULL,conflict_at=NULL FROM disabled d WHERE l.syncer_id=$3 AND l.user_id=d.id")
+            .bind(&missing).bind(&syncer.organization).bind(&syncer.id).execute(&mut *conn).await?.rows_affected();
         }
         if !syncer.is_read_only {
             let candidates:Vec<User>=sqlx::query_as("SELECT * FROM users u WHERE owner=$1 AND NOT is_deleted AND NOT is_admin AND NOT is_forbidden AND NOT EXISTS(SELECT 1 FROM syncer_user_links l WHERE l.user_id=u.id) ORDER BY id LIMIT 10001 FOR UPDATE")
@@ -2187,11 +2315,14 @@ impl SyncerExecutor {
         Ok(run)
     }
 
-    async fn reject_iam_database(conn: &mut PgConnection, source: &PgPool) -> AppResult<()> {
+    async fn reject_iam_database<'a>(
+        conn: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+        source: &PgPool,
+    ) -> AppResult<()> {
         let local: (String, i32, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
             "SELECT current_database(),inet_server_port(),pg_postmaster_start_time()",
         )
-        .fetch_one(&mut *conn)
+        .fetch_one(conn)
         .await?;
         let remote: (String, i32, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
             "SELECT current_database(),inet_server_port(),pg_postmaster_start_time()",
@@ -2324,8 +2455,20 @@ impl SyncerExecutor {
         columns: &[TableColumn],
         op: &PendingOperation,
     ) -> AppResult<Option<Value>> {
+        if super::syncer_mysql::is_mysql(syncer) {
+            return super::syncer_mysql::apply(
+                conn,
+                syncer,
+                columns,
+                &op.source_key,
+                op.expected_source.as_ref(),
+                &op.desired_source,
+                |row| Self::source_projection(syncer, columns, row),
+            )
+            .await;
+        }
         let pool = Self::connect_external_postgres(syncer).await?;
-        Self::reject_iam_database(conn, &pool).await?;
+        Self::reject_iam_database(&mut *conn, &pool).await?;
         let table_name = syncer.table_name.as_deref().unwrap_or_default();
         Self::validate_writable_table(&pool, table_name, columns).await?;
         let table = Self::quote_identifier_path(table_name)?;

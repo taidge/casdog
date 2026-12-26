@@ -1,10 +1,10 @@
-use salvo::oapi::extract::{JsonBody, PathParam, QueryParam};
+use salvo::oapi::extract::{PathParam, QueryParam};
 use salvo::prelude::*;
 use sqlx::{Pool, Postgres};
 
 use crate::error::{AppError, AppResult};
 use crate::hoops::authz::Principal;
-use crate::models::{CreateOrderRequest, OrderResponse, UpdateOrderRequest};
+use crate::models::OrderResponse;
 use crate::services::{OrderService, PaymentFlowService};
 
 fn request_origin(req: &Request) -> Option<String> {
@@ -75,52 +75,6 @@ pub async fn get_order(depot: &mut Depot, id: PathParam<String>) -> AppResult<Js
 
     let order = OrderService::get_by_id(&pool, &id).await?;
     Ok(Json(order))
-}
-
-#[endpoint(tags("Order"), summary = "Create order")]
-pub async fn add_order(
-    depot: &mut Depot,
-    body: JsonBody<CreateOrderRequest>,
-) -> AppResult<Json<OrderResponse>> {
-    let pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
-        .clone();
-
-    let order = OrderService::create(&pool, body.into_inner()).await?;
-    Ok(Json(order))
-}
-
-#[endpoint(tags("Order"), summary = "Update order")]
-pub async fn update_order(
-    depot: &mut Depot,
-    id: PathParam<String>,
-    body: JsonBody<UpdateOrderRequest>,
-) -> AppResult<Json<OrderResponse>> {
-    let pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
-        .clone();
-
-    let order = OrderService::update(&pool, &id, body.into_inner()).await?;
-    Ok(Json(order))
-}
-
-#[endpoint(tags("Order"), summary = "Delete order")]
-pub async fn delete_order(
-    depot: &mut Depot,
-    id: PathParam<String>,
-) -> AppResult<Json<serde_json::Value>> {
-    let pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
-        .clone();
-
-    OrderService::delete(&pool, &id).await?;
-    Ok(Json(serde_json::json!({
-        "status": "ok",
-        "msg": "Order deleted"
-    })))
 }
 
 #[endpoint(tags("Order"), summary = "Pay order")]

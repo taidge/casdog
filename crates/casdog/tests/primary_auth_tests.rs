@@ -3,7 +3,6 @@
 mod fixture_network;
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     handlers::{password_mfa, primary_auth},
     services::{
         PasswordService, auth_service::LoginRequest, mfa_service::MfaService,
@@ -209,7 +208,6 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
         let router = || {
             Router::new()
                 .push(Router::with_path("api/login").post(password_mfa::login))
@@ -219,16 +217,10 @@ impl Fixture {
                         .post(password_mfa::consume_password_session),
                 )
         };
-        let service = Service::new(router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(diesel.clone()),
-        );
-        let other = Service::new(router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(other_pool.clone())
-                .inject(diesel),
-        );
+        let service =
+            Service::new(router()).hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
+        let other = Service::new(router())
+            .hoop(salvo::affix_state::AffixList::new().inject(other_pool.clone()));
         let owner = format!("primary-{}", uuid::Uuid::new_v4());
         let user = uuid::Uuid::new_v4().to_string();
         let app = uuid::Uuid::new_v4().to_string();

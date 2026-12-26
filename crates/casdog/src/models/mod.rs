@@ -61,3 +61,6 @@ pub use product::*;
 pub use subscription::*;
 pub use ticket::*;
 pub use transaction::*;
+
+pub mod page;
+pub use page::{Page, PageQuery};

@@ -2,7 +2,6 @@
 //! all HTTP provider calls use a loopback mock. Run with CASDOG_TEST_DATABASE_URL --ignored.
 use casdog::{
     config::AppConfig,
-    diesel_pool::{DieselPool, create_diesel_pool},
     handlers::social_link,
     models::Provider,
     services::{AuthService, UserService, social_state_service::OAuthFlow},
@@ -19,7 +18,6 @@ use uuid::Uuid;
 
 struct Fixture {
     pool: PgPool,
-    diesel: DieselPool,
     service: Service,
     org: String,
     app: String,
@@ -34,7 +32,6 @@ impl Fixture {
         AppConfig::load().unwrap();
         let url = std::env::var("CASDOG_TEST_DATABASE_URL").unwrap();
         let pool = PgPool::connect(&url).await.unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -93,14 +90,10 @@ impl Fixture {
             .fetch_one(&pool)
             .await
             .unwrap();
-        let service = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(diesel.clone()),
-        );
+        let service = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
         Self {
             pool,
-            diesel,
             service,
             org,
             app,
@@ -112,7 +105,7 @@ impl Fixture {
         }
     }
     async fn token(&self, id: &str) -> String {
-        let users = UserService::new(self.diesel.clone());
+        let users = UserService::new(self.pool.clone());
         AuthService::new(users.clone())
             .generate_token(&users.get_by_id(id).await.unwrap())
             .unwrap()
@@ -451,7 +444,7 @@ async fn linking_rechecks_logout_epoch_and_requires_recent_session() {
             .await
             .is_err()
     );
-    let users = UserService::new(f.diesel.clone());
+    let users = UserService::new(f.pool.clone());
     let auth = AuthService::new(users.clone());
     let mut old = auth.claims_for_user(&users.get_by_id(&f.a).await.unwrap());
     old.iat -= 301;

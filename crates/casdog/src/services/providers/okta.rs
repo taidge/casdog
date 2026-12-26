@@ -82,7 +82,12 @@ impl OAuthProviderTrait for OktaProvider {
         )
     }
 
-    async fn exchange_code(&self, code: &str, redirect_uri: &str) -> AppResult<String> {
+    async fn exchange_code_token(
+        &self,
+        code: &str,
+        redirect_uri: &str,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+    ) -> AppResult<super::oauth_provider::OAuthToken> {
         if code.is_empty() || code.len() > 8192 {
             return Err(failed());
         }
@@ -118,10 +123,16 @@ impl OAuthProviderTrait for OktaProvider {
             return Err(failed());
         }
 
-        Ok(token_resp.access_token)
+        Ok((token_resp.access_token).into())
     }
 
-    async fn get_user_info(&self, access_token: &str) -> AppResult<ProviderUserInfo> {
+    async fn get_user_info_verified(
+        &self,
+        envelope: &super::oauth_provider::OAuthToken,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+        _identity: Option<super::oauth_provider::VerifiedIdentity>,
+    ) -> AppResult<ProviderUserInfo> {
+        let access_token = envelope.access_token.as_str();
         if access_token.is_empty()
             || access_token.len() > 16384
             || access_token.chars().any(char::is_control)

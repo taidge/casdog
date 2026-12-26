@@ -198,10 +198,7 @@ async fn native_configuration_roundtrip_and_legacy_projection_preserve_effective
         internal.metadata.as_deref(),
         Some("{\"opaque\":\"opaque-real\"}")
     );
-    for path in [
-        format!("/api/providers/{id}"),
-        format!("/api/get-provider?id={}/custom", f.owner),
-    ] {
+    for path in [format!("/api/providers/{id}")] {
         assert_eq!(
             f.request("GET", &path, None, &f.foreign).await.status_code,
             Some(StatusCode::FORBIDDEN)
@@ -215,18 +212,8 @@ async fn native_configuration_roundtrip_and_legacy_projection_preserve_effective
             .status_code,
         Some(StatusCode::FORBIDDEN)
     );
-    let legacy = f
-        .ok(
-            "GET",
-            &format!("/api/get-provider?id={}/custom", f.owner),
-            None,
-        )
-        .await;
-    assert_eq!(legacy["data"]["clientSecret"], "***");
-    assert_eq!(legacy["data"]["userMapping"]["id"], "identity.key");
-    assert_eq!(legacy["data"]["metadata"], "***");
-    let updated=f.ok("POST",&format!("/api/update-provider?id={}/custom",f.owner),Some(json!({"owner":f.owner,"name":"custom","clientSecret":"***","clientSecret2":"***","userMapping":"{\"id\":\"identity.id\"}"}))).await;
-    assert_eq!(updated["object"]["userMapping"]["id"], "identity.id");
+    let updated=f.ok("PUT",&format!("/api/providers/{id}"),Some(json!({"client_secret":"***","client_secret2":"***","user_mapping":{"id":"identity.id"}}))).await;
+    assert_eq!(updated["user_mapping"]["id"], "identity.id");
     assert_eq!(
         f.saved(id).await.client_secret.as_deref(),
         Some("primary-real")
@@ -318,7 +305,7 @@ async fn payment_metadata_masks_merge_aliases_rotation_and_locked_concurrent_pre
 
 #[tokio::test]
 #[ignore = "requires CASDOG_TEST_DATABASE_URL"]
-async fn missing_markers_invalid_mapping_headers_and_legacy_updates_rollback_completely() {
+async fn missing_markers_invalid_mapping_headers_and_updates_rollback_completely() {
     let f = Fixture::new().await;
     for field in [
         "client_secret",
@@ -330,12 +317,6 @@ async fn missing_markers_invalid_mapping_headers_and_legacy_updates_rollback_com
         body[field] = json!("***");
         assert_eq!(
             f.request("POST", "/api/providers", Some(body.clone()), &f.admin)
-                .await
-                .status_code,
-            Some(StatusCode::BAD_REQUEST)
-        );
-        assert_eq!(
-            f.request("POST", "/api/add-provider", Some(body), &f.admin)
                 .await
                 .status_code,
             Some(StatusCode::BAD_REQUEST)
@@ -366,23 +347,6 @@ async fn missing_markers_invalid_mapping_headers_and_legacy_updates_rollback_com
                 "PUT",
                 &format!("/api/providers/{id}"),
                 Some(patch.clone()),
-                &f.admin
-            )
-            .await
-            .status_code,
-            Some(StatusCode::BAD_REQUEST)
-        );
-        let after: Value = sqlx::query_scalar("SELECT to_jsonb(p) FROM providers p WHERE id=$1")
-            .bind(id)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-        assert_eq!(after, before);
-        assert_eq!(
-            f.request(
-                "POST",
-                &format!("/api/update-provider?id={}/valid", f.owner),
-                Some(patch),
                 &f.admin
             )
             .await
@@ -429,17 +393,6 @@ async fn missing_markers_invalid_mapping_headers_and_legacy_updates_rollback_com
             "PUT",
             &format!("/api/providers/{telegram_id}"),
             Some(dangerous.clone()),
-            &f.admin
-        )
-        .await
-        .status_code,
-        Some(StatusCode::BAD_REQUEST)
-    );
-    assert_eq!(
-        f.request(
-            "POST",
-            &format!("/api/update-provider?id={}/telegram", f.owner),
-            Some(dangerous),
             &f.admin
         )
         .await
@@ -517,13 +470,9 @@ async fn missing_markers_invalid_mapping_headers_and_legacy_updates_rollback_com
         Some("sendgrid-fallback-key")
     );
     let masked = f
-        .ok(
-            "GET",
-            &format!("/api/get-provider?id={}/sendgrid-fallback", f.owner),
-            None,
-        )
+        .ok("GET", &format!("/api/providers/{fallback_id}"), None)
         .await;
-    assert_eq!(masked["data"]["clientId"], "***");
+    assert_eq!(masked["client_id"], "***");
     assert_eq!(
         f.request(
             "PUT",

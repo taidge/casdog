@@ -38,7 +38,6 @@ struct LarkUserResponse {
 struct LarkUserData {
     open_id: String,
     name: String,
-    en_name: Option<String>,
     email: Option<String>,
     avatar_url: Option<String>,
 }
@@ -54,7 +53,12 @@ impl OAuthProviderTrait for LarkProvider {
         )
     }
 
-    async fn exchange_code(&self, code: &str, _redirect_uri: &str) -> AppResult<String> {
+    async fn exchange_code_token(
+        &self,
+        code: &str,
+        _redirect_uri: &str,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+    ) -> AppResult<super::oauth_provider::OAuthToken> {
         let client = reqwest::Client::new();
 
         let resp = client
@@ -85,9 +89,15 @@ impl OAuthProviderTrait for LarkProvider {
             .data
             .map(|d| d.access_token)
             .ok_or_else(|| AppError::Internal("No access token in Lark response".to_string()))
+            .map(Into::into)
     }
-
-    async fn get_user_info(&self, access_token: &str) -> AppResult<ProviderUserInfo> {
+    async fn get_user_info_verified(
+        &self,
+        envelope: &super::oauth_provider::OAuthToken,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+        _identity: Option<super::oauth_provider::VerifiedIdentity>,
+    ) -> AppResult<ProviderUserInfo> {
+        let access_token = envelope.access_token.as_str();
         let client = reqwest::Client::new();
 
         let resp = client

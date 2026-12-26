@@ -55,7 +55,7 @@ async fn provider(conn: &mut PgConnection, id: &str, write: bool) -> AppResult<P
         .ok_or_else(|| AppError::NotFound("Provider not found".into()))
 }
 
-fn eligible(record: &Provider) -> AppResult<()> {
+pub(crate) fn eligible(record: &Provider) -> AppResult<()> {
     if super::providers::http_delivery::is_custom_http(record) {
         return super::provider_configuration_service::validate(record);
     }

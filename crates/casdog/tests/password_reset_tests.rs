@@ -180,20 +180,12 @@ fn password_reset_contract_accepts_camel_case_aliases() {
 async fn reset_dispatch_policy_hash_and_atomic_session_revocation() {
     let mut f = Fixture::new().await;
     casdog::config::AppConfig::load().unwrap();
-    let diesel = casdog::diesel_pool::create_diesel_pool(
-        &std::env::var("CASDOG_TEST_DATABASE_URL").unwrap(),
-    )
-    .await
-    .unwrap();
-    let users = casdog::services::UserService::new(diesel.clone());
+    let users = casdog::services::UserService::new(f.pool.clone());
     let old_token = casdog::services::AuthService::new(users.clone())
         .generate_token(&users.get_by_id(&f.user).await.unwrap())
         .unwrap();
-    let service = salvo::Service::new(casdog::routes::create_router()).hoop(
-        salvo::affix_state::AffixList::new()
-            .inject(f.pool.clone())
-            .inject(diesel),
-    );
+    let service = salvo::Service::new(casdog::routes::create_router())
+        .hoop(salvo::affix_state::AffixList::new().inject(f.pool.clone()));
     use salvo::test::{ResponseExt, TestClient};
     let before = TestClient::get("http://localhost/api/get-account")
         .add_header("Authorization", format!("Bearer {old_token}"), true)

@@ -1,7 +1,6 @@
 //! Normal Group DELETE must retract its tenant-local JSON and managed ledgers.
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     models::{User, UserResponse},
     services::{AuthService, UserService},
 };
@@ -30,7 +29,6 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
         let owner = format!("group-delete-{}", uuid::Uuid::new_v4().simple());
         let foreign = format!("group-foreign-{}", uuid::Uuid::new_v4().simple());
         sqlx::query("INSERT INTO organizations(id,owner,name,display_name) VALUES($1,'admin','built-in','Built in') ON CONFLICT(name) DO NOTHING").bind(uuid::Uuid::new_v4().to_string()).execute(&pool).await.unwrap();
@@ -44,14 +42,11 @@ impl Fixture {
             .fetch_one(&pool)
             .await
             .unwrap();
-        let token = AuthService::new(UserService::new(diesel.clone()))
+        let token = AuthService::new(UserService::new(pool.clone()))
             .generate_token(&UserResponse::from(user))
             .unwrap();
-        let service = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(diesel),
-        );
+        let service = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
         Self {
             pool,
             service,

@@ -2,8 +2,7 @@
 //! Prepare test jars with scripts/prepare-kerberos-fixture.ps1; no AD or Docker.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use casdog::{
-    config::AppConfig, diesel_pool::create_diesel_pool, models::Organization,
-    services::kerberos_service::KerberosService,
+    config::AppConfig, models::Organization, services::kerberos_service::KerberosService,
 };
 use jsonwebtoken::{EncodingKey, Header, encode};
 use salvo::{
@@ -48,19 +47,24 @@ impl Kdc {
             .parent()
             .unwrap()
             .to_path_buf();
-        let cases = workspace.join("target/phase13/kerberos-cases");
+        let metadata = Command::new("cargo")
+            .args(["metadata", "--no-deps", "--format-version", "1"])
+            .current_dir(&workspace)
+            .output()
+            .await
+            .unwrap();
+        assert!(metadata.status.success());
+        let paths: Value = serde_json::from_slice(&metadata.stdout).unwrap();
+        let fixtures = PathBuf::from(paths["target_directory"].as_str().unwrap()).join("phase13");
+        let cases = fixtures.join("kerberos-cases");
         std::fs::create_dir_all(&cases).unwrap();
         let directory = tempfile::tempdir_in(cases).unwrap();
         let realm = format!("R{}.CASDOG.TEST", uuid::Uuid::new_v4().simple());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        let classpath = std::env::var("CASDOG_KERBY_CLASSPATH").unwrap_or_else(|_| {
-            workspace
-                .join("target/phase13/kerby/*")
-                .to_string_lossy()
-                .to_string()
-        });
+        let classpath = std::env::var("CASDOG_KERBY_CLASSPATH")
+            .unwrap_or_else(|_| fixtures.join("kerby/*").to_string_lossy().to_string());
         let mut command = Command::new("java");
         command
             .arg("--class-path")
@@ -175,11 +179,8 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let service = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(create_diesel_pool(&url).await.unwrap()),
-        );
+        let service = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
         let owner = format!("kerberos-{}", uuid::Uuid::new_v4());
         let keytab = kdc.keytab("casdog.localhost");
         let org:Organization=sqlx::query_as("INSERT INTO organizations(id,owner,name,display_name,kerberos_realm,kerberos_kdc_host,kerberos_keytab,kerberos_service_name) VALUES($1,'admin',$2,'Kerberos',$3,'127.0.0.1:88',$4,'HTTP/casdog.localhost') RETURNING *")
@@ -536,10 +537,7 @@ async fn kerberos_mfa_uses_browser_challenge_and_rechecks_current_org_configurat
 async fn organization_apis_mask_retain_and_validate_effective_kerberos_configuration_atomically() {
     let mut kdc = Kdc::start().await;
     let f = Fixture::new(&kdc).await;
-    for path in [
-        format!("/api/organizations/{}", f.org.id),
-        format!("/api/get-organization?id=admin/{}", f.org.name),
-    ] {
+    for path in [format!("/api/organizations/{}", f.org.id)] {
         let mut response = TestClient::get(format!("http://localhost{path}"))
             .bearer_auth(f.bearer(true))
             .send(&f.service)
@@ -564,9 +562,6 @@ async fn organization_apis_mask_retain_and_validate_effective_kerberos_configura
     assert_eq!(native.status_code, Some(StatusCode::OK));
     let body: Value = native.take_json().await.unwrap();
     assert!(!body.to_string().contains(&f.keytab));
-    let legacy=TestClient::post(format!("http://localhost/api/update-organization?id=admin/{}",f.org.name)).bearer_auth(f.bearer(true))
-        .json(&json!({"owner":"admin","name":f.org.name,"displayName":"Legacy retained","kerberosKeytab":"***"})).send(&f.service).await;
-    assert_eq!(legacy.status_code, Some(StatusCode::OK));
     for body in [
         json!({"kerberosKeytab":""}),
         json!({"kerberosRealm":"FOREIGN.TEST"}),

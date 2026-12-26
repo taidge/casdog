@@ -1,7 +1,6 @@
 //! Native provider configuration -> real HTTP OAuth -> shared browser/MFA proof.
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     services::providers::{
         generic_oauth::GenericOAuthProvider,
         oauth_provider::{self as oauth, OAuthProviderTrait},
@@ -327,14 +326,14 @@ async fn generic_transport_refuses_private_without_grant_redirects_errors_oversi
     )
     .unwrap();
     assert!(
-        okta.exchange_code("code", "https://app.test/callback")
+        okta.exchange_code_token("code", "https://app.test/callback", &Default::default())
             .await
             .is_err()
     );
     assert_eq!(wire.hits.load(Ordering::SeqCst), 0);
     assert!(
         wire.provider(false)
-            .exchange_code("code", "https://app.test/callback")
+            .exchange_code_token("code", "https://app.test/callback", &Default::default())
             .await
             .is_err()
     );
@@ -353,35 +352,54 @@ async fn generic_transport_refuses_private_without_grant_redirects_errors_oversi
     assert_eq!(auth.query_pairs().filter(|(k, _)| k == "scope").count(), 1);
     assert_eq!(
         provider
-            .exchange_code("code", "https://app.test/callback")
+            .exchange_code_token("code", "https://app.test/callback", &Default::default())
             .await
-            .unwrap(),
+            .unwrap()
+            .access_token,
         "wire-token"
     );
     assert_eq!(
-        provider.get_user_info("wire-token").await.unwrap().username,
+        provider
+            .get_user_info_verified(
+                &String::from("wire-token").into(),
+                &Default::default(),
+                None
+            )
+            .await
+            .unwrap()
+            .username,
         "wire-user"
     );
     for mode in [1, 2, 3, 6] {
         wire.mode.store(mode, Ordering::SeqCst);
         let error = provider
-            .exchange_code("code", "https://app.test/callback")
+            .exchange_code_token("code", "https://app.test/callback", &Default::default())
             .await
-            .unwrap_err()
+            .err()
+            .expect("exchange should fail")
             .to_string();
         assert!(!error.contains("wire-secret"));
         assert!(!error.contains(&wire.origin));
     }
     for mode in [4, 5] {
         wire.mode.store(mode, Ordering::SeqCst);
-        assert!(provider.get_user_info("wire-token").await.is_err());
+        assert!(
+            provider
+                .get_user_info_verified(
+                    &String::from("wire-token").into(),
+                    &Default::default(),
+                    None
+                )
+                .await
+                .is_err()
+        );
     }
     assert_eq!(wire.traps.load(Ordering::SeqCst), 0);
     wire.mode.store(7, Ordering::SeqCst);
     let started = std::time::Instant::now();
     assert!(
         provider
-            .exchange_code("code", "https://app.test/callback")
+            .exchange_code_token("code", "https://app.test/callback", &Default::default())
             .await
             .is_err()
     );
@@ -436,11 +454,8 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let service = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(create_diesel_pool(&url).await.unwrap()),
-        );
+        let service = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
         let wire = Wire::start().await;
         let owner = format!("oauth-{}", uuid::Uuid::new_v4());
         let admin = uuid::Uuid::new_v4().to_string();

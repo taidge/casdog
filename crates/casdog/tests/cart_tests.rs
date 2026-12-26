@@ -53,25 +53,17 @@ impl Fixture {
             (&other, "other", false),
             (&admin, "admin", true),
         ] {
-            sqlx::query("INSERT INTO users(id,owner,name,display_name,password_hash,is_admin,balance) VALUES($1,$2,$3,$3,'unused',$4,1000)").bind(id).bind(&owner).bind(name).bind(is_admin).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO users(id,owner,name,display_name,password_hash,is_admin,balance) VALUES($1,$2,$3,$3,'unused',$4,100000)").bind(id).bind(&owner).bind(name).bind(is_admin).execute(&pool).await.unwrap();
         }
         let book = uuid::Uuid::new_v4().to_string();
         let pen = uuid::Uuid::new_v4().to_string();
         let provider = uuid::Uuid::new_v4().to_string();
-        for (id, name, price) in [(&book, "book", 20.0), (&pen, "pen", 5.0)] {
+        for (id, name, price) in [(&book, "book", 2000), (&pen, "pen", 500)] {
             sqlx::query("INSERT INTO products(id,owner,name,display_name,price,quantity,currency) VALUES($1,$2,$3,$3,$4,10,'USD')").bind(id).bind(&owner).bind(name).bind(price).execute(&pool).await.unwrap();
         }
         sqlx::query("INSERT INTO providers(id,owner,name,display_name,category,type) VALUES($1,$2,'payment','Payment','Payment','Balance')").bind(&provider).bind(&owner).execute(&pool).await.unwrap();
-        let diesel = casdog::diesel_pool::create_diesel_pool(
-            &std::env::var("CASDOG_TEST_DATABASE_URL").unwrap(),
-        )
-        .await
-        .unwrap();
-        let app = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(diesel),
-        );
+        let app = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
         Self {
             pool,
             app,
@@ -173,7 +165,7 @@ impl Fixture {
             .await
             .unwrap()
     }
-    async fn wallet(&self) -> f64 {
+    async fn wallet(&self) -> i64 {
         sqlx::query_scalar("SELECT balance FROM users WHERE id=$1")
             .bind(&self.buyer)
             .fetch_one(&self.pool)
@@ -194,14 +186,14 @@ impl Fixture {
         .execute(&self.pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO plans(id,owner,name,display_name,price_per_month,price_per_year,currency,role,is_enabled) VALUES($1,$2,$3,$3,10,100,'USD',$4,true)").bind(&plan).bind(&self.owner).bind(name).bind(&role).execute(&self.pool).await.unwrap();
+        sqlx::query("INSERT INTO plans(id,owner,name,display_name,price_per_month,price_per_year,currency,role,is_enabled) VALUES($1,$2,$3,$3,1000,10000,'USD',$4,true)").bind(&plan).bind(&self.owner).bind(name).bind(&role).execute(&self.pool).await.unwrap();
         sqlx::query("INSERT INTO pricings(id,owner,name,display_name,plans,is_enabled) VALUES($1,$2,$3,$3,$4,true)").bind(&pricing).bind(&self.owner).bind(name).bind(json!([plan]).to_string()).execute(&self.pool).await.unwrap();
-        sqlx::query("INSERT INTO products(id,owner,name,display_name,price,quantity,currency,plan_id) VALUES($1,$2,$3,$3,10,10,'USD',$4)").bind(&product).bind(&self.owner).bind(name).bind(&plan).execute(&self.pool).await.unwrap();
+        sqlx::query("INSERT INTO products(id,owner,name,display_name,price,quantity,currency,plan_id) VALUES($1,$2,$3,$3,1000,10,'USD',$4)").bind(&product).bind(&self.owner).bind(name).bind(&plan).execute(&self.pool).await.unwrap();
         (product, plan, pricing, role)
     }
     async fn recharge(&self) -> String {
         let id = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO products(id,owner,name,display_name,price,quantity,currency,is_recharge,recharge_options,disable_custom_recharge) VALUES($1,$2,'recharge','Recharge',0,-1,'USD',true,'[10,20]',true)").bind(&id).bind(&self.owner).execute(&self.pool).await.unwrap();
+        sqlx::query("INSERT INTO products(id,owner,name,display_name,price,quantity,currency,is_recharge,recharge_options,disable_custom_recharge) VALUES($1,$2,'recharge','Recharge',0,-1,'USD',true,'[1000,2000]',true)").bind(&id).bind(&self.owner).execute(&self.pool).await.unwrap();
         id
     }
     async fn provider(&self, kind: &str) {
@@ -280,7 +272,7 @@ async fn cart_cas_self_scope_edit_remove_and_quote_revalidation_are_real_api_ope
         Some(StatusCode::FORBIDDEN)
     );
     let confirmed = f.confirmation(&cart);
-    sqlx::query("UPDATE products SET price=21 WHERE id=$1")
+    sqlx::query("UPDATE products SET price=2100 WHERE id=$1")
         .bind(&f.book)
         .execute(&f.pool)
         .await
@@ -303,7 +295,7 @@ async fn cart_cas_self_scope_edit_remove_and_quote_revalidation_are_real_api_ope
             "buyer",
         )
         .await;
-    assert_eq!(response["data"]["order"]["price"], 52.0);
+    assert_eq!(response["data"]["order"]["price"], 5200);
     assert!(f.get("buyer").await["items"].as_array().unwrap().is_empty());
     f.replace("buyer", json!([{"productId":f.pen,"quantity":1}]))
         .await;
@@ -346,7 +338,7 @@ async fn two_pools_create_one_parent_checkout_and_debit_once_for_multiple_skus()
     b.unwrap();
     assert_eq!(f.count("payments").await, 1);
     assert_eq!(f.count("transactions").await, 1);
-    assert_eq!(f.wallet().await, 945.0);
+    assert_eq!(f.wallet().await, 94500);
     assert_eq!(f.stock(&f.book).await, (8, 2));
     assert_eq!(f.stock(&f.pen).await, (7, 3));
     let history = f.json("GET", "/api/store/purchases", None, "buyer").await;
@@ -395,7 +387,7 @@ async fn multi_sku_stock_failure_rolls_back_the_whole_payment_and_then_can_retry
     assert!(f.pay(id, "buyer").await.is_err());
     assert_eq!(f.stock(&f.book).await, (10, 0));
     assert_eq!(f.stock(&f.pen).await, (1, 0));
-    assert_eq!(f.wallet().await, 1000.0);
+    assert_eq!(f.wallet().await, 100000);
     assert_eq!(f.count("payments").await, 0);
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
@@ -413,7 +405,7 @@ async fn multi_sku_stock_failure_rolls_back_the_whole_payment_and_then_can_retry
         .await
         .unwrap();
     f.pay(id, "buyer").await.unwrap();
-    assert_eq!(f.wallet().await, 950.0);
+    assert_eq!(f.wallet().await, 95000);
     assert_eq!(f.stock(&f.book).await, (8, 2));
     assert_eq!(f.stock(&f.pen).await, (8, 2));
     f.cleanup().await;
@@ -426,10 +418,10 @@ async fn small_multiline_coupon_allocates_exact_cents_without_negative_last_line
     let mut items = Vec::new();
     for n in 0..9 {
         let id = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO products(id,owner,name,display_name,price,quantity,currency) VALUES($1,$2,$3,$3,0.01,1,'USD')").bind(&id).bind(&f.owner).bind(format!("cent-{n}")).execute(&f.pool).await.unwrap();
+        sqlx::query("INSERT INTO products(id,owner,name,display_name,price,quantity,currency) VALUES($1,$2,$3,$3,1,1,'USD')").bind(&id).bind(&f.owner).bind(format!("cent-{n}")).execute(&f.pool).await.unwrap();
         items.push(json!({"productId":id,"quantity":1}));
     }
-    let response=f.json("POST","/api/add-coupon",Some(json!({"owner":f.owner,"name":"rounding","code":"ROUND","discountType":"fixed","discount":0.08,"quantity":1,"scope":"universal","currency":"USD"})),"admin").await;
+    let response=f.json("POST","/api/add-coupon",Some(json!({"owner":f.owner,"name":"rounding","code":"ROUND","discountType":"fixed","discount":8,"quantity":1,"scope":"universal","currency":"USD"})),"admin").await;
     assert_eq!(response["status"], "ok");
     let cart = f.replace("buyer", json!(items)).await;
     let mut request = f.confirmation(&cart);
@@ -454,7 +446,7 @@ async fn small_multiline_coupon_allocates_exact_cents_without_negative_last_line
     );
     let id = result["order"]["id"].as_str().unwrap();
     f.pay(id, "buyer").await.unwrap();
-    assert_eq!(f.wallet().await, 999.99);
+    assert_eq!(f.wallet().await, 99999);
     assert_eq!(f.count("transactions").await, 1);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT used_count FROM coupons WHERE owner=$1")
@@ -465,6 +457,50 @@ async fn small_multiline_coupon_allocates_exact_cents_without_negative_last_line
         1
     );
     f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated CASDOG_TEST_DATABASE_URL"]
+async fn direct_and_cart_checkout_round_once_and_respect_the_same_cap() {
+    for (cap, expected) in [(0_i64, 100_i64), (30, 171)] {
+        let f = Fixture::new().await;
+        sqlx::query("UPDATE products SET price=201 WHERE owner=$1")
+            .bind(&f.owner)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let coupon = json!({"owner":f.owner,"name":"half","code":"HALF","discountType":"percentage",
+            "discount":5000,"maxDiscount":cap,"quantity":2,"maxUsagePerUser":2,"scope":"universal","currency":"USD"});
+        f.json("POST", "/api/add-coupon", Some(coupon), "admin")
+            .await;
+        let direct = f
+            .json(
+                "POST",
+                &format!(
+                    "/api/buy-product?id={}&providerName={}&couponCode=HALF",
+                    f.book, f.provider
+                ),
+                None,
+                "buyer",
+            )
+            .await;
+        assert_eq!(direct["order"]["price"], expected);
+        assert_eq!(direct["data"]["amount"], expected);
+        let cart = f
+            .replace("buyer", json!([{"productId":f.pen,"quantity":1}]))
+            .await;
+        let mut request = f.confirmation(&cart);
+        request["couponCode"] = json!("HALF");
+        let checked = f
+            .json("POST", "/api/store/cart/checkout", Some(request), "buyer")
+            .await;
+        let order = &checked["data"]["order"];
+        assert_eq!(order["price"], expected);
+        assert_eq!(checked["data"]["lines"][0]["amount_cents"], expected);
+        f.pay(order["id"].as_str().unwrap(), "buyer").await.unwrap();
+        assert_eq!(f.wallet().await, 100000 - 2 * expected);
+        f.cleanup().await;
+    }
 }
 
 #[derive(Clone)]
@@ -779,20 +815,18 @@ async fn mixed_cart_one_external_payment_credits_recharge_and_grants_each_plan_o
     f.provider("Stripe").await;
     let gateway = RecoveryGateway::new().await;
     let driver = gateway.stripe();
-    let items = json!([{"productId":f.book,"quantity":2},{"productId":recharge,"quantity":2,"customPrice":10},{"productId":product1,"quantity":2,"planName":plan1,"pricingName":pricing1,"period":"monthly"},{"productId":product2,"quantity":1,"planName":plan2,"pricingName":pricing2,"period":"yearly"}]);
+    let items = json!([{"productId":f.book,"quantity":2},{"productId":recharge,"quantity":2,"customPrice":1000},{"productId":product1,"quantity":2,"planName":plan1,"pricingName":pricing1,"period":"monthly"},{"productId":product2,"quantity":1,"planName":plan2,"pricingName":pricing2,"period":"yearly"}]);
     f.replace("buyer", items).await;
     let result = f.checkout("buyer").await;
     assert_eq!(result["total_amount_cents"], 18000);
     let id = result["order"]["id"].as_str().unwrap();
-    let historical = f
-        .json("GET", &format!("/api/get-order?id={id}"), None, "buyer")
-        .await;
-    let infos = historical["data"]["productInfos"].as_array().unwrap();
+    let historical = f.json("GET", "/api/store/purchases", None, "buyer").await;
+    let infos = historical["data"][0]["lines"].as_array().unwrap();
     assert_eq!(infos.len(), 4);
-    assert_eq!(infos[1]["isRecharge"], true);
-    assert_eq!(infos[1]["price"], 10.0);
-    assert_eq!(infos[2]["planName"], "premium");
-    assert_eq!(infos[2]["pricingName"], "premium");
+    assert_eq!(infos[1]["kind"], "recharge");
+    assert_eq!(infos[1]["unit_amount_cents"], 1000);
+    assert_eq!(infos[2]["plan_name"], "premium");
+    assert_eq!(infos[2]["pricing_name"], "premium");
     assert_eq!(infos[2]["quantity"], 2);
 
     let payment = PaymentFlowService::start_order_payment_using(
@@ -801,7 +835,7 @@ async fn mixed_cart_one_external_payment_credits_recharge_and_grants_each_plan_o
     .await
     .unwrap();
     assert!(!payment.auto_paid);
-    assert_eq!(f.wallet().await, 1000.0);
+    assert_eq!(f.wallet().await, 100000);
     assert_eq!(f.count("subscriptions").await, 0);
     assert_eq!(f.count("transactions").await, 0);
     assert_eq!(f.stock(&f.book).await, (8, 0));
@@ -846,7 +880,7 @@ async fn mixed_cart_one_external_payment_credits_recharge_and_grants_each_plan_o
     assert_eq!(f.count("orders").await, 1);
     assert_eq!(f.count("payments").await, 1);
     assert_eq!(f.count("transactions").await, 2);
-    assert_eq!(f.wallet().await, 1020.0);
+    assert_eq!(f.wallet().await, 102000);
     assert_eq!(f.count("subscriptions").await, 2);
     assert_eq!(f.stock(&f.book).await, (8, 2));
     assert_eq!(f.stock(&recharge).await, (-1, 2));
@@ -880,12 +914,12 @@ async fn mixed_cart_one_external_payment_credits_recharge_and_grants_each_plan_o
         0
     );
     assert_eq!(
-        sqlx::query_scalar::<_, f64>("SELECT sum(amount) FROM transactions WHERE owner=$1")
+        sqlx::query_scalar::<_, i64>("SELECT sum(amount)::bigint FROM transactions WHERE owner=$1")
             .bind(&f.owner)
             .fetch_one(&f.pool)
             .await
             .unwrap(),
-        -160.0
+        -16000
     );
     // A plan bought inside a unified order is a valid proven renewal source.
     sqlx::query("UPDATE pricings SET users='[]'::jsonb WHERE id=$1")
@@ -948,7 +982,7 @@ async fn stripe_cart_cancel_waits_for_remote_expire_and_releases_every_sku_once(
     assert_eq!(f.stock(&f.book).await, (10, 0));
     assert_eq!(f.stock(&f.pen).await, (10, 0));
     assert_eq!(f.count("transactions").await, 0);
-    assert_eq!(f.wallet().await, 1000.0);
+    assert_eq!(f.wallet().await, 100000);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM order_line_stock_reservations WHERE order_id=$1 AND state='released'").bind(id).fetch_one(&f.pool).await.unwrap(),2);
     f.cleanup().await;
 }
@@ -972,7 +1006,7 @@ async fn paypal_cart_approval_captures_once_for_the_unified_parent_amount() {
     )
     .await
     .unwrap();
-    assert_eq!(payment.payment.amount, 30.0);
+    assert_eq!(payment.payment.amount, 3000);
     gateway.status(&payment.payment.id, "APPROVED");
     let second = PgPoolOptions::new()
         .max_connections(4)
@@ -991,7 +1025,7 @@ async fn paypal_cart_approval_captures_once_for_the_unified_parent_amount() {
     b.unwrap();
     assert_eq!(gateway.state.lock().unwrap().captures, 1);
     assert_eq!(f.count("transactions").await, 1);
-    assert_eq!(f.wallet().await, 1000.0);
+    assert_eq!(f.wallet().await, 100000);
     assert_eq!(f.stock(&f.book).await, (9, 1));
     assert_eq!(f.stock(&f.pen).await, (8, 2));
     f.cleanup().await;
@@ -1000,89 +1034,39 @@ async fn paypal_cart_approval_captures_once_for_the_unified_parent_amount() {
 
 #[tokio::test]
 #[ignore = "requires migration043 and CASDOG_TEST_DATABASE_URL"]
-async fn legacy_user_cart_cas_and_place_order_share_the_canonical_store_without_partial_user_edits()
-{
+async fn cart_revision_rejects_stale_updates_and_place_order_preserves_cart() {
     let f = Fixture::new().await;
-    let path = format!("/api/get-user?id={}/buyer", f.owner);
-    let response = f.json("GET", &path, None, "buyer").await;
-    let mut user = response["data"].clone();
-    assert_eq!(user["cartRevision"], 0);
-    user["cart"] = json!([{"owner":f.owner,"name":"book","price":0.01,"quantity":2}]);
-    f.json(
-        "POST",
-        &format!("/api/update-user?id={}/buyer", f.owner),
-        Some(user.clone()),
-        "buyer",
-    )
-    .await;
-    assert_eq!(f.get("buyer").await["total_amount_cents"], 4000);
-    assert_eq!(f.get("buyer").await["items"][0]["quantity"], 2);
+    let initial = f.get("buyer").await;
+    f.replace("buyer", json!([{"productId":f.book,"quantity":2}]))
+        .await;
     let stale = f
         .request(
-            "POST",
-            &format!("/api/update-user?id={}/buyer", f.owner),
-            Some(user),
+            "PUT",
+            "/api/store/cart",
+            Some(json!({"revision":initial["revision"],"items":[]})),
             "buyer",
         )
         .await;
     assert_eq!(stale.status_code, Some(StatusCode::CONFLICT));
-    let mut user = f.json("GET", &path, None, "buyer").await["data"].clone();
-    user["displayName"] = json!("Must not change profile with cart");
-    user["cart"] = json!([]);
-    let revision = f.get("buyer").await["revision"].clone();
-    let bad = f
-        .request(
-            "POST",
-            &format!("/api/update-user?id={}/buyer", f.owner),
-            Some(user),
-            "buyer",
-        )
-        .await;
-    assert_ne!(bad.status_code, Some(StatusCode::OK));
-    assert_eq!(f.get("buyer").await["revision"], revision);
-    assert_eq!(
-        sqlx::query_scalar::<_, String>("SELECT display_name FROM users WHERE id=$1")
-            .bind(&f.buyer)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap(),
-        "buyer"
-    );
-    let current = f.json("GET", &path, None, "buyer").await["data"].clone();
-    assert_eq!(
-        f.request(
-            "POST",
-            &format!("/api/update-user?id={}/buyer", f.owner),
-            Some(current),
-            "other"
-        )
-        .await
-        .status_code,
-        Some(StatusCode::FORBIDDEN)
-    );
-    let placed=f.json("POST",&format!("/api/place-order?owner={}&userName=buyer",f.owner),Some(json!({"productInfos":[{"name":"book","price":0.01,"quantity":1},{"name":"pen","price":999,"quantity":2}]})),"buyer").await;
-    assert_eq!(placed["data"]["price"], 30.0);
+    assert_eq!(f.get("buyer").await["items"][0]["quantity"], 2);
+    let placed=f.json("POST",&format!("/api/place-order?owner={}&userName=buyer",f.owner),Some(json!({"productInfos":[{"productId":f.book,"quantity":1},{"productId":f.pen,"quantity":2}]})),"buyer").await;
+    assert_eq!(placed["data"]["price"], 3000);
     assert_eq!(placed["lines"].as_array().unwrap().len(), 2);
     assert_eq!(f.get("buyer").await["items"][0]["quantity"], 2);
     let id = placed["data"]["id"].as_str().unwrap();
-    let historical = f
-        .json("GET", &format!("/api/get-order?id={id}"), None, "buyer")
-        .await;
-    let infos = historical["data"]["productInfos"].as_array().unwrap();
+    let historical = f.json("GET", "/api/store/purchases", None, "buyer").await;
+    let infos = historical["data"][0]["lines"].as_array().unwrap();
     assert_eq!(infos.len(), 2);
-    assert_eq!(infos[0]["name"], "book");
-    assert_eq!(infos[0]["price"], 20.0);
-    assert_eq!(infos[1]["name"], "pen");
-    assert_eq!(infos[1]["price"], 5.0);
+    assert_eq!(infos[0]["product_name"], "book");
+    assert_eq!(infos[0]["unit_amount_cents"], 2000);
+    assert_eq!(infos[1]["product_name"], "pen");
+    assert_eq!(infos[1]["unit_amount_cents"], 500);
     assert_eq!(infos[1]["quantity"], 2);
-    assert_eq!(historical["data"]["products"], json!(["book", "pen"]));
+    assert_eq!(historical["data"][0]["id"], id);
     assert_eq!(
-        f.request("GET", &format!("/api/get-order?id={id}"), None, "other")
-            .await
-            .status_code,
-        Some(StatusCode::FORBIDDEN)
+        f.json("GET", "/api/store/purchases", None, "other").await["data"],
+        json!([])
     );
-
     PaymentFlowService::start_order_payment(
         &f.pool,
         id,
@@ -1095,22 +1079,19 @@ async fn legacy_user_cart_cas_and_place_order_share_the_canonical_store_without_
     .await
     .unwrap();
     assert_eq!(f.count("payments").await, 1);
-    assert_eq!(f.wallet().await, 970.0);
+    assert_eq!(f.wallet().await, 97000);
     let payment_id: String = sqlx::query_scalar("SELECT payment_id FROM orders WHERE id=$1")
         .bind(id)
         .fetch_one(&f.pool)
         .await
         .unwrap();
-    let payment_path = format!("/api/get-payment?id={payment_id}");
     assert_eq!(
-        f.json("GET", &payment_path, None, "buyer").await["data"]["id"],
+        f.json("GET", "/api/store/purchases", None, "buyer").await["data"][0]["payment_id"],
         payment_id
     );
     assert_eq!(
-        f.request("GET", &payment_path, None, "other")
-            .await
-            .status_code,
-        Some(StatusCode::FORBIDDEN)
+        f.json("GET", "/api/store/purchases", None, "other").await["data"],
+        json!([])
     );
     f.cleanup().await;
 }
@@ -1228,7 +1209,7 @@ async fn cart_recharge_currency_and_current_pricing_invites_are_checked_before_a
         )
         .await;
     assert_eq!(invalid.status_code, Some(StatusCode::BAD_REQUEST));
-    let cart=f.replace("buyer",json!([{"productId":f.book,"quantity":1},{"productId":recharge,"quantity":1,"customPrice":10}])).await;
+    let cart=f.replace("buyer",json!([{"productId":f.book,"quantity":1},{"productId":recharge,"quantity":1,"customPrice":1000}])).await;
     assert_eq!(
         f.request(
             "POST",
@@ -1307,7 +1288,7 @@ async fn cart_recharge_currency_and_current_pricing_invites_are_checked_before_a
         .unwrap();
     assert!(f.pay(id, "buyer").await.is_err());
     assert_eq!(f.count("payments").await, 0);
-    assert_eq!(f.wallet().await, 1000.0);
+    assert_eq!(f.wallet().await, 100000);
     assert_eq!(f.stock(&product).await, (10, 0));
     let mut machine = f.actor("buyer");
     machine.application_identity = true;
@@ -1321,7 +1302,7 @@ async fn invalid_cart_rows_can_be_removed_individually_without_reaccepting_the_r
  {
     let f = Fixture::new().await;
     let valid = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO products(id,owner,name,display_name,price,quantity,currency) VALUES($1,$2,'valid','Valid',2,10,'USD')").bind(&valid).bind(&f.owner).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO products(id,owner,name,display_name,price,quantity,currency) VALUES($1,$2,'valid','Valid',200,10,'USD')").bind(&valid).bind(&f.owner).execute(&f.pool).await.unwrap();
     f.replace("buyer",json!([{"productId":f.book,"quantity":1},{"productId":f.pen,"quantity":1},{"productId":valid,"quantity":1}])).await;
     sqlx::query("UPDATE products SET is_deleted=true WHERE id=$1")
         .bind(&f.book)
@@ -1374,19 +1355,8 @@ async fn invalid_cart_rows_can_be_removed_individually_without_reaccepting_the_r
     let increase=f.request("PUT","/api/store/cart",Some(json!({"revision":revision,"items":[{"productId":f.pen,"quantity":2},{"productId":valid,"quantity":1}]})),"buyer").await;
     assert_eq!(increase.status_code, Some(StatusCode::CONFLICT));
     assert_eq!(f.get("buyer").await["revision"], revision);
-    let path = format!("/api/get-user?id={}/buyer", f.owner);
-    let mut user = f.json("GET", &path, None, "buyer").await["data"].clone();
-    let rows = user["cart"].as_array_mut().unwrap();
-    assert_eq!(rows.len(), 2);
-    rows.retain(|v| v["productId"] != f.pen);
-    assert_eq!(rows.len(), 1);
-    f.json(
-        "POST",
-        &format!("/api/update-user?id={}/buyer", f.owner),
-        Some(user),
-        "buyer",
-    )
-    .await;
+    f.replace("buyer", json!([{"productId":valid,"quantity":1}]))
+        .await;
     let ready = f.get("buyer").await;
     assert_eq!(ready["valid"], true);
     assert_eq!(ready["items"].as_array().unwrap().len(), 1);
@@ -1394,7 +1364,7 @@ async fn invalid_cart_rows_can_be_removed_individually_without_reaccepting_the_r
     f.pay(placed["order"]["id"].as_str().unwrap(), "buyer")
         .await
         .unwrap();
-    assert_eq!(f.wallet().await, 998.0);
+    assert_eq!(f.wallet().await, 99800);
     assert_eq!(f.stock(&valid).await, (9, 1));
     // Created snapshots are promises only after checkout was accepted. A first
     // Balance debit must re-check the current plan and role availability.
@@ -1420,7 +1390,7 @@ async fn invalid_cart_rows_can_be_removed_individually_without_reaccepting_the_r
             .await
             .unwrap();
         assert!(f.pay(pending_id, "buyer").await.is_err(), "{table}.{field}");
-        assert_eq!(f.wallet().await, 998.0, "{table}.{field}");
+        assert_eq!(f.wallet().await, 99800, "{table}.{field}");
         assert_eq!(f.stock(&product).await, (10, 0), "{table}.{field}");
         assert_eq!(f.count("payments").await, 1, "{table}.{field}");
         assert_eq!(f.count("transactions").await, 1, "{table}.{field}");
@@ -1443,7 +1413,7 @@ async fn invalid_cart_rows_can_be_removed_individually_without_reaccepting_the_r
             .unwrap();
     }
     f.pay(pending_id, "buyer").await.unwrap();
-    assert_eq!(f.wallet().await, 988.0);
+    assert_eq!(f.wallet().await, 98800);
     assert_eq!(f.stock(&product).await, (9, 1));
     assert_eq!(f.count("payments").await, 2);
     assert_eq!(f.count("transactions").await, 2);

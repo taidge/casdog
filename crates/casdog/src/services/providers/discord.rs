@@ -45,7 +45,12 @@ impl OAuthProviderTrait for DiscordProvider {
         )
     }
 
-    async fn exchange_code(&self, code: &str, redirect_uri: &str) -> AppResult<String> {
+    async fn exchange_code_token(
+        &self,
+        code: &str,
+        redirect_uri: &str,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+    ) -> AppResult<super::oauth_provider::OAuthToken> {
         let client = reqwest::Client::new();
         let resp = client
             .post("https://discord.com/api/oauth2/token")
@@ -66,10 +71,16 @@ impl OAuthProviderTrait for DiscordProvider {
             .await
             .map_err(|e| AppError::Internal(format!("Discord token parse failed: {}", e)))?;
 
-        Ok(token_resp.access_token)
+        Ok((token_resp.access_token).into())
     }
 
-    async fn get_user_info(&self, access_token: &str) -> AppResult<ProviderUserInfo> {
+    async fn get_user_info_verified(
+        &self,
+        envelope: &super::oauth_provider::OAuthToken,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+        _identity: Option<super::oauth_provider::VerifiedIdentity>,
+    ) -> AppResult<ProviderUserInfo> {
+        let access_token = envelope.access_token.as_str();
         let client = reqwest::Client::new();
         let resp = client
             .get("https://discord.com/api/users/@me")

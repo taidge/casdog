@@ -1,7 +1,6 @@
 //! PostgreSQL-backed MFA replay and FaceID first-factor regressions (001–027).
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     handlers::{login_compat, password_mfa, social_session},
     models::User,
     services::{
@@ -43,7 +42,6 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
         let router = || {
             Router::new()
                 .push(Router::with_path("api/login").post(password_mfa::login))
@@ -60,16 +58,10 @@ impl Fixture {
                         .post(login_compat::faceid_signin_finish),
                 )
         };
-        let service = Service::new(router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(diesel.clone()),
-        );
-        let other = Service::new(router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(other_pool.clone())
-                .inject(diesel),
-        );
+        let service =
+            Service::new(router()).hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
+        let other = Service::new(router())
+            .hoop(salvo::affix_state::AffixList::new().inject(other_pool.clone()));
         let owner = format!("replay-{}", uuid::Uuid::new_v4());
         let user = uuid::Uuid::new_v4().to_string();
         let app = uuid::Uuid::new_v4().to_string();

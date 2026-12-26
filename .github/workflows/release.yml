@@ -1,56 +1,71 @@
 name: Release
-
 permissions:
   contents: read
-
 on:
   push:
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
-
+    tags: ["v*"]
 jobs:
   publish:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        package:
-          - crate: casdog-server
-            path: crates/server
-
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: integration
+          POSTGRES_DB: casdog_test
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      CASDOG_TEST_DATABASE_URL: postgres://postgres:integration@localhost:5432/casdog_test
+      CASDOG_TEST_ISOLATED: "1"
     steps:
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Get releasing version
-        working-directory: ${{ matrix.package.path }}
-        run: echo NEXT_VERSION=$(sed -nE 's/^\s*version = "(.*?)"/\1/p' Cargo.toml | head -1) >> $GITHUB_ENV
-
-      - name: Check published version
-        run: echo PREV_VERSION=$(cargo search ${{ matrix.package.crate }} --limit 1 | sed -nE 's/^[^"]*"//; s/".*//1p' -) >> $GITHUB_ENV
-
-      - name: Cargo login
-        if: env.NEXT_VERSION != env.PREV_VERSION
-        run: cargo login ${{ secrets.CRATES_TOKEN }}
-
-      - name: Cargo package
-        if: env.NEXT_VERSION != env.PREV_VERSION
-        working-directory: ${{ matrix.package.path }}
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - name: Resolve release from Cargo metadata
         run: |
-          echo "Releasing version: $NEXT_VERSION"
-          echo "Published version: $PREV_VERSION"
-          echo "Cargo Packaging..."
-          cargo package
-
-      - name: Publish ${{ matrix.package.crate }}
-        if: env.NEXT_VERSION != env.PREV_VERSION
-        working-directory: ${{ matrix.package.path }}
+          cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/workspace.json"
+          package=$(jq -ce '.packages[] | select(.name=="casdog")' "$RUNNER_TEMP/workspace.json")
+          version=$(jq -r .version <<< "$package")
+          test "$GITHUB_REF_NAME" = "v$version"
+          echo "PACKAGE_DIR=$(dirname "$(jq -r .manifest_path <<< "$package")")" >> "$GITHUB_ENV"
+          echo "ARCHIVE=$(jq -r .target_directory "$RUNNER_TEMP/workspace.json")/package/casdog-$version.crate" >> "$GITHUB_ENV"
+      - run: cd web && trunk build --release
+      - name: Bundle UI and migrations
         run: |
-          echo "Cargo Publishing..."
-          cargo publish --no-verify
-          echo "New version $NEXT_VERSION has been published"
+          cp -R web/dist "$PACKAGE_DIR/web-dist"
+          cp -R migrations "$PACKAGE_DIR/migrations"
+          cargo package -p casdog --locked --allow-dirty
+      - name: Inspect archive in isolation
+        run: |
+          root=$(mktemp -d)
+          tar -xzf "$ARCHIVE" -C "$root" --strip-components=1
+          diff -qr web/dist "$root/web-dist"
+          diff -qr migrations "$root/migrations"
+          echo "UNPACKED=$root" >> "$GITHUB_ENV"
+          cd "$root"
+          cargo build --release --locked --offline --bin casdog
+      - name: Migrate an empty database
+        run: |
+          for file in migrations/*.sql; do
+            echo "$file"
+            psql "$CASDOG_TEST_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f "$file"
+          done
+      - name: Smoke test packaged binary
+        run: |
+          cd "$UNPACKED"
+          binary=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/release/casdog
+          CASDOG__DATABASE__URL="$CASDOG_TEST_DATABASE_URL" "$binary" &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          curl --retry-connrefused --retry 30 --retry-delay 2 -fsS localhost:8000/api/health | jq -e '.status=="ok"'
+          curl -fsS localhost:8000/ | cmp - web-dist/index.html
+          for asset in web-dist/*.wasm; do curl -fsS "localhost:8000/$(basename "$asset")" | cmp - "$asset"; done
+      - name: Publish verified sources
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
+        run: cargo publish -p casdog --allow-dirty --locked

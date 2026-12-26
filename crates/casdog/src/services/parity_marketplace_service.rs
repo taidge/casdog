@@ -1,4 +1,4 @@
-use super::service::{authorize, identity, random_secret, text};
+use super::parity_resource_service::{authorize, identity, random_secret, text};
 use crate::error::{AppError, AppResult};
 use crate::hoops::authz::Principal;
 use chrono::Utc;
@@ -87,7 +87,7 @@ fn trusted_url(value: &str, global: bool, font: bool) -> bool {
     if trusted.iter().any(|p| canonical.starts_with(p)) {
         return true;
     }
-    if let Ok(origin) = super::super::social_login::public_origin() {
+    if let Ok(origin) = super::social_state_service::public_origin() {
         if let Ok(origin) = reqwest::Url::parse(&origin) {
             if url.origin() == origin.origin() {
                 return true;
@@ -299,11 +299,11 @@ pub fn validate_theme(theme: &Value, global: bool) -> AppResult<()> {
 async fn theme_admin(conn: &mut sqlx::PgConnection, p: &Principal, owner: &str) -> AppResult<()> {
     authorize(p, owner)?;
     if !p.admin || p.is_application() {
-        return Err(super::service::denied());
+        return Err(super::parity_resource_service::denied());
     }
     let current:Option<bool>=sqlx::query_scalar("SELECT true FROM users WHERE id=$1 AND owner=$2 AND name=$3 AND is_admin AND NOT is_deleted AND NOT is_forbidden FOR SHARE").bind(&p.id).bind(&p.owner).bind(&p.name).fetch_optional(&mut *conn).await?;
     if current != Some(true) {
-        return Err(super::service::denied());
+        return Err(super::parity_resource_service::denied());
     }
     Ok(())
 }
@@ -370,8 +370,8 @@ async fn install_theme(
     .await?;
     write_theme(&mut tx, id, &theme).await?;
     tx.commit().await?;
-    Ok(super::service::masked(
-        super::service::Kind::Integration,
+    Ok(super::parity_resource_service::masked(
+        super::parity_resource_service::Kind::Integration,
         document,
         false,
     ))
@@ -727,7 +727,7 @@ pub async fn install(
         ));
     }
     if item["requiresGlobalAdmin"] == true && !principal.global_admin() {
-        return Err(super::service::denied());
+        return Err(super::parity_resource_service::denied());
     }
     let kind = text(&bundle["manifest"], "type");
     if kind == "theme" {
@@ -842,8 +842,8 @@ pub async fn install(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(super::service::masked(
-        super::service::Kind::Integration,
+    Ok(super::parity_resource_service::masked(
+        super::parity_resource_service::Kind::Integration,
         document,
         false,
     ))

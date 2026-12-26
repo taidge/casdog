@@ -81,6 +81,11 @@ pub async fn delete_resource(depot: &mut Depot, id: PathParam<String>) -> AppRes
         .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
         .clone();
 
-    ResourceService::delete(&pool, &id).await?;
+    ResourceService::delete(
+        &pool,
+        &id,
+        &crate::hoops::authz::Principal::from_depot(depot)?,
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

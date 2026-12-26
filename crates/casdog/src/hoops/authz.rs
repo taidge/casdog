@@ -297,6 +297,7 @@ async fn check_named_reference(
 pub fn validate_profile(body: &Value) -> AppResult<()> {
     let object = body.as_object().ok_or_else(denied)?;
     const FIELDS: &[&str] = &[
+        "profile_version",
         "display_name",
         "avatar",
         "first_name",
@@ -387,7 +388,10 @@ async fn authorize(req: &mut Request, depot: &Depot) -> AppResult<()> {
     // Network exceptions are deliberate global decisions, even when a tenant
     // happens to own a provider in a similarly named namespace.
     let segments: Vec<_> = path.split('/').collect();
-    if segments.len() == 3 && matches!(segments[0], "providers" | "syncers") && segments[2] == "network-approval" {
+    if segments.len() == 3
+        && matches!(segments[0], "providers" | "syncers")
+        && segments[2] == "network-approval"
+    {
         return Err(denied()); // Current real global administrators returned above.
     }
     // These handlers bind identity/proofs to the authenticated user themselves.
@@ -762,7 +766,9 @@ async fn authorize(req: &mut Request, depot: &Depot) -> AppResult<()> {
                 && matches!(
                     (segments[0], segments[2]),
                     ("groups", "users")
+                        | ("users", "access")
                         | ("syncers", "run")
+                        | ("syncers", "progress")
                         | ("orders", "pay")
                         | ("orders", "cancel")
                         | ("orders", "reconcile")

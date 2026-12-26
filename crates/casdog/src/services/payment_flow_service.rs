@@ -46,6 +46,16 @@ pub struct PaymentNotifyResult {
 }
 
 impl PaymentFlowService {
+    /// Only payment commands may mutate a reserved checkout. The database
+    /// guard expires with this transaction, including on early return.
+    async fn begin_checkout(pool: &PgPool) -> AppResult<Transaction<'static, Postgres>> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT set_config('casdog.checkout_write','on',true)")
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
+    }
+
     /// Internal Balance renewal capability. The durable work token is checked
     /// inside the very transaction that debits funds; no user JWT is synthesized.
     pub(crate) async fn pay_subscription_renewal(
@@ -54,10 +64,7 @@ impl PaymentFlowService {
         token: &str,
         order_id: &str,
     ) -> AppResult<PaymentStartResult> {
-        let mut tx = pool.begin().await?;
-        sqlx::query("SELECT set_config('casdog.checkout_write','on',true)")
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = Self::begin_checkout(pool).await?;
         let order = Self::load_order_for_update(&mut tx, order_id).await?;
         if let Some(payment_id) = order.payment_id.as_deref().filter(|s| !s.is_empty()) {
             let payment = Self::load_payment_for_update(&mut tx, payment_id).await?;
@@ -164,10 +171,7 @@ impl PaymentFlowService {
         // All mutations use the same lock order: order, payment, product, user.
         // This serializes checkout creation across server instances as well as
         // cancellation and webhooks, without a process-local mutex.
-        let mut tx = pool.begin().await?;
-        sqlx::query("SELECT set_config('casdog.checkout_write','on',true)")
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = Self::begin_checkout(pool).await?;
         let order = Self::load_order_for_update(&mut tx, order_id).await?;
         Self::authorize_order(&mut tx, &order, current_owner, current_name, is_admin).await?;
         if let Some(payment_id) = order.payment_id.as_deref().filter(|id| !id.is_empty()) {
@@ -296,7 +300,7 @@ impl PaymentFlowService {
         }
     }
 
-    fn provider_fingerprint(provider: &Provider) -> String {
+    pub(crate) fn provider_fingerprint(provider: &Provider) -> String {
         let identity = json!([
             provider.id,
             provider.provider_type,
@@ -438,10 +442,7 @@ impl PaymentFlowService {
             Self::release_remote_lease(pool, &payment.id, &token, Some(&error.to_string())).await?;
             return Err(error);
         }
-        let mut tx = pool.begin().await?;
-        sqlx::query("SELECT set_config('casdog.checkout_write','on',true)")
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = Self::begin_checkout(pool).await?;
         let order = Self::load_order_for_update(&mut tx, &order.id).await?;
         let payment = Self::load_payment_for_update(&mut tx, &payment.id).await?;
         let lease: Option<String> = sqlx::query_scalar(
@@ -518,10 +519,7 @@ impl PaymentFlowService {
         is_admin: bool,
         gateway: Option<&dyn PaymentProvider>,
     ) -> AppResult<OrderResponse> {
-        let mut tx = pool.begin().await?;
-        sqlx::query("SELECT set_config('casdog.checkout_write','on',true)")
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = Self::begin_checkout(pool).await?;
         let order = Self::load_order_for_update(&mut tx, order_id).await?;
         Self::authorize_order(&mut tx, &order, current_owner, current_name, is_admin).await?;
         if order.state.eq_ignore_ascii_case("canceled") {
@@ -645,7 +643,7 @@ impl PaymentFlowService {
         }
         if let Some(amount) = result.amount {
             crate::services::ProductService::validate_price(amount, false)?;
-            if (amount - payment.amount).abs() > 0.000001 {
+            if amount != payment.amount {
                 return Err(AppError::Authentication(
                     "Provider settlement amount does not match checkout".into(),
                 ));
@@ -879,10 +877,7 @@ impl PaymentFlowService {
         };
         if let Some(remote) = remote {
             if let Some(url) = remote.pay_url {
-                let mut tx = pool.begin().await?;
-                sqlx::query("SELECT set_config('casdog.checkout_write','on',true)")
-                    .execute(&mut *tx)
-                    .await?;
+                let mut tx = Self::begin_checkout(pool).await?;
                 Self::load_order_for_update(&mut tx, order_id).await?;
                 let current = Self::load_payment_for_update(&mut tx, &payment.id).await?;
                 if !Self::is_terminal_payment_state(&current.state) {
@@ -949,10 +944,10 @@ impl PaymentFlowService {
         }
 
         if let Some(amount) = notify_result.amount
-            && (!amount.is_finite() || (amount - payment.amount).abs() > 0.000001)
+            && amount != payment.amount
         {
             return Err(AppError::Authentication(format!(
-                "Payment amount mismatch: expected {:.2}, got {:.2}",
+                "Payment amount mismatch: expected {} minor units, got {}",
                 payment.amount, amount
             )));
         }
@@ -1018,10 +1013,7 @@ impl PaymentFlowService {
         expected_lease: Option<&str>,
     ) -> AppResult<PaymentNotifyResult> {
         let new_state = Self::map_provider_payment_state(state);
-        let mut tx = pool.begin().await?;
-        sqlx::query("SELECT set_config('casdog.checkout_write','on',true)")
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = Self::begin_checkout(pool).await?;
         // Lock the order first, exactly as start/cancel do. Never invert this
         // order by locking the payment before its order.
         let order = Self::load_order_by_payment_optional_tx(&mut tx, payment_id).await?;
@@ -1263,7 +1255,7 @@ impl PaymentFlowService {
         order: &Order,
         payment: &Payment,
         provider: &Provider,
-        balance_snapshot: Option<f64>,
+        balance_snapshot: Option<i64>,
     ) -> AppResult<Option<String>> {
         let transaction_name = format!("purchase_{}", payment.name);
         let existing = sqlx::query_scalar::<_, String>(
@@ -1290,7 +1282,8 @@ impl PaymentFlowService {
         // The reservation pins the purchased SKU even if its catalogue entry is
         // archived or renamed while the external checkout is awaiting payment.
         let product_id: Option<String> =
-            sqlx::query_scalar("SELECT product_id FROM order_stock_reservations WHERE order_id=$1")
+            sqlx::query_scalar("SELECT product_id FROM order_stock_reservations WHERE order_id=$1
+                UNION ALL SELECT min(product_id) FROM order_lines WHERE order_id=$1 HAVING count(DISTINCT product_id)=1")
                 .bind(&order.id)
                 .fetch_optional(&mut **tx)
                 .await?;
@@ -1498,7 +1491,7 @@ impl PaymentFlowService {
                 continue;
             }
             let mut item_order = order.clone();
-            item_order.price = line.amount_cents as f64 / 100.0;
+            item_order.price = line.amount_cents;
             item_order.quantity = line.quantity;
             item_order.product_name = Some(line.product_name);
             item_order.product_display_name = Some(line.display_name);
@@ -1575,14 +1568,8 @@ impl PaymentFlowService {
                 &json!({"balance_currency":user.balance_currency,"currency":user.currency}),
                 currency,
             )?;
-            let absolute =
-                crate::services::ProductService::validate_price(user.balance.abs(), false)?;
-            let current = if user.balance < 0.0 {
-                -absolute
-            } else {
-                absolute
-            };
-            let new_cents = current
+            let new_cents = user
+                .balance
                 .checked_add(benefit.amount_cents)
                 .filter(|v| v.abs() <= 900_000_000_000_000)
                 .ok_or_else(|| {
@@ -1590,7 +1577,7 @@ impl PaymentFlowService {
                         "Recharge would exceed the supported account balance".into(),
                     )
                 })?;
-            let balance = new_cents as f64 / 100.0;
+            let balance = new_cents;
             sqlx::query("UPDATE users SET balance=$2,updated_at=NOW() WHERE id=$1 AND owner=$3")
                 .bind(&user.id)
                 .bind(balance)
@@ -1614,9 +1601,9 @@ impl PaymentFlowService {
                 .bind(Uuid::new_v4().to_string()).bind(&order.owner).bind(if let Some(line_id)=line_id {format!("recharge_{}_{}",payment.name,line_id)}else{format!("recharge_{}",payment.name)})
                 .bind(&provider.id).bind(Self::normalize_provider_type(&provider.provider_type))
                 .bind(product_id).bind(&user.id).bind(&user.signup_application)
-                .bind(benefit.amount_cents as f64/100.0).bind(currency).bind(balance)
+                .bind(benefit.amount_cents).bind(currency).bind(balance)
                 .execute(&mut **tx).await?;
-            json!({"kind":"recharge","creditedAmount":benefit.amount_cents as f64/100.0,"balance":balance})
+            json!({"kind":"recharge","creditedAmount":benefit.amount_cents,"balance":balance})
         } else {
             let plan_id = benefit
                 .plan_id
@@ -1756,12 +1743,7 @@ impl PaymentFlowService {
     }
 
     fn validate_order_amount(order: &Order) -> AppResult<()> {
-        if order.quantity <= 0
-            || !order.price.is_finite()
-            || order.price < 0.0
-            || order.price > 9_000_000_000_000.0
-            || ((order.price * 100.0).round() - order.price * 100.0).abs() > 0.000001
-        {
+        if order.quantity <= 0 || !(0..=super::money::LIMIT).contains(&order.price) {
             return Err(AppError::Validation(
                 "Invalid order quantity or amount; checkout uses cents".into(),
             ));
@@ -1828,6 +1810,19 @@ impl PaymentFlowService {
         }
         sqlx::query("INSERT INTO order_stock_reservations(order_id,product_id,quantity,finite_stock) VALUES($1,$2,$3,$4)")
             .bind(&order.id).bind(&product_id).bind(order.quantity).bind(finite).execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    /// A failed local attempt has no gateway payment to reconcile. If a
+    /// concurrent attempt attached a payment, leave settlement to that payment.
+    pub async fn fail_unstarted_order(pool: &PgPool, id: &str) -> AppResult<()> {
+        let mut tx = Self::begin_checkout(pool).await?;
+        if let Some(order)=sqlx::query_as::<_,Order>("UPDATE orders SET state='Failed', error_text='Payment could not be started',updated_at=now()
+            WHERE id=$1 AND state='Created' AND coalesce(payment_id,'')='' RETURNING *")
+            .bind(id).fetch_optional(&mut *tx).await? {
+            Self::release_product_stock(&mut tx,&order).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 

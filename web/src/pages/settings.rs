@@ -41,16 +41,16 @@ fn editor(app: AppState) -> Element {
         stack((
             action(scope,"Load site settings",busy,message,move ||async move {
                 let response=app.request("GET","/api/get-setting",None).await?;let data=&response["data"];
-                retention.set(data["recordRetentionDays"].as_i64().unwrap_or_default().to_string());open.set(data["dbMaxOpenConns"].as_i64().unwrap_or_default().to_string());idle.set(data["dbMaxIdleConns"].as_i64().unwrap_or_default().to_string());lifetime.set(data["dbConnMaxLifetime"].as_i64().unwrap_or_default().to_string());pool_status.set(data["runtime"]["poolSettingsMessage"].as_str().unwrap_or("Connection pool settings are pending.").into());loaded.set(true);Ok("Site settings loaded.".into())
+                retention.set(data["recordRetentionDays"].as_i64().unwrap_or_default().to_string());open.set(data["dbMaxOpenConns"].as_i64().unwrap_or_default().to_string());idle.set(data["dbIdleSeconds"].as_i64().unwrap_or_default().to_string());lifetime.set(data["dbConnMaxLifetime"].as_i64().unwrap_or_default().to_string());pool_status.set(data["runtime"]["poolSettingsMessage"].as_str().unwrap_or("Connection pool settings are pending.").into());loaded.set(true);Ok("Site settings loaded.".into())
             }),
             label("Audit retention applies to organizations without their own retention period. Zero keeps records indefinitely. Expired records are removed automatically."),
             field(scope,"Audit retention days",retention),
-            label("Pool settings apply to this instance after saving and propagate to other instances. Zero open uses PostgreSQL's server connection limit; zero idle keeps two idle connections; zero lifetime has no age limit. SQLx and Diesel each enforce these limits, and active older requests finish on their previous pools."),
-            field(scope,"Maximum open connections",open),field(scope,"Maximum idle connections",idle),field(scope,"Connection lifetime (seconds)",lifetime),
+            label("Pool settings apply to this instance after saving and propagate to other instances. Open connections are capped at one fifth of server capacity per generation. Zero uses this cap, a 300 second idle timeout or no lifetime limit. In-flight requests retain their original pool."),
+            field(scope,"Maximum open connections",open),field(scope,"Idle timeout (seconds)",idle),field(scope,"Connection lifetime (seconds)",lifetime),
             action(scope,"Save site settings",busy,message,move ||async move {
                 if !loaded.get() {return Err("Load current settings before editing.".into());}
                 let parse=|value:String|value.parse::<i64>().map_err(|_|"Enter whole non-negative settings values.".to_string());
-                let value=json!({"recordRetentionDays":parse(retention.get())?,"dbMaxOpenConns":parse(open.get())?,"dbMaxIdleConns":parse(idle.get())?,"dbConnMaxLifetime":parse(lifetime.get())?});
+                let value=json!({"recordRetentionDays":parse(retention.get())?,"dbMaxOpenConns":parse(open.get())?,"dbIdleSeconds":parse(idle.get())?,"dbConnMaxLifetime":parse(lifetime.get())?});
                 let response=app.request("POST","/api/update-setting",Some(value)).await?;
                 if response["recordRetentionApplied"]!=true {return Err("The server did not confirm the retention policy.".into());}
                 pool_status.set(response["runtime"]["poolSettingsMessage"].as_str().or_else(||response["msg"].as_str()).unwrap_or("Connection pool settings are pending.").into());

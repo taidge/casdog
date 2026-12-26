@@ -2,7 +2,6 @@
 use base64::Engine;
 use casdog::{
     config::AppConfig,
-    diesel_pool::create_diesel_pool,
     models::Provider,
     services::providers::{
         generic_oauth::{self as generic, GenericOAuthProvider},
@@ -321,7 +320,7 @@ async fn templates_post_secrets_in_form_preserve_token_extras_and_never_follow_i
     assert_eq!(token.extra["openid"], SUBJECT);
     // Reconstruct the adapter for another stage: no per-instance token cache.
     let other = GenericOAuthProvider::from_resolved(&provider, &endpoints, true).unwrap();
-    let info = other.get_user_info_token(&token, &context).await.unwrap();
+    let info = user_info(&other, &token, &context).await.unwrap();
     assert_eq!(info.id, SUBJECT);
     assert_eq!(info.email.as_deref(), Some("same@example.test"));
     assert!(!wire.requests.lock().unwrap()[0].contains(SECRET));
@@ -331,12 +330,7 @@ async fn templates_post_secrets_in_form_preserve_token_extras_and_never_follow_i
     };
     imprecise.extra["openid"] = json!(1.25);
     let before = wire.hits.load(Ordering::SeqCst);
-    assert!(
-        other
-            .get_user_info_token(&imprecise, &context)
-            .await
-            .is_err()
-    );
+    assert!(user_info(&other, &imprecise, &context).await.is_err());
     assert_eq!(wire.hits.load(Ordering::SeqCst), before);
     wire.mode.store(6, Ordering::SeqCst);
     let token = client
@@ -344,7 +338,7 @@ async fn templates_post_secrets_in_form_preserve_token_extras_and_never_follow_i
         .await
         .unwrap();
     let before = wire.hits.load(Ordering::SeqCst);
-    assert!(other.get_user_info_token(&token, &context).await.is_err());
+    assert!(user_info(&other, &token, &context).await.is_err());
     assert_eq!(wire.hits.load(Ordering::SeqCst), before);
     for mode in [7, 8] {
         wire.mode.store(mode, Ordering::SeqCst);
@@ -439,17 +433,10 @@ impl Fixture {
             .connect(&url)
             .await
             .unwrap();
-        let diesel = create_diesel_pool(&url).await.unwrap();
-        let service = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(pool.clone())
-                .inject(diesel.clone()),
-        );
-        let other = Service::new(casdog::routes::create_router()).hoop(
-            salvo::affix_state::AffixList::new()
-                .inject(other_pool)
-                .inject(diesel),
-        );
+        let service = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
+        let other = Service::new(casdog::routes::create_router())
+            .hoop(salvo::affix_state::AffixList::new().inject(other_pool));
         let owner = format!("endpoints-{}", uuid::Uuid::new_v4());
         let foreign = format!("foreign-{}", uuid::Uuid::new_v4());
         let app = uuid::Uuid::new_v4().to_string();
@@ -711,3 +698,7 @@ async fn failed_discovery_creates_no_state_foreign_application_makes_no_requests
     assert_eq!(f.wire.hits.load(Ordering::SeqCst), before);
     f.cleanup().await;
 }
+
+#[path = "support/oauth_adapter.rs"]
+mod oauth_adapter;
+use oauth_adapter::user_info;

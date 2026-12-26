@@ -1,4 +1,4 @@
-use salvo::oapi::extract::{JsonBody, PathParam, QueryParam};
+use salvo::oapi::extract::{PathParam, QueryParam};
 use salvo::prelude::*;
 use sqlx::{Pool, Postgres};
 use std::collections::HashMap;
@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::hoops::authz::Principal;
-use crate::models::{CreatePaymentRequest, PaymentResponse, UpdatePaymentRequest};
+use crate::models::PaymentResponse;
 use crate::services::{PaymentFlowService, PaymentService};
 
 #[derive(Debug, serde::Deserialize, salvo::oapi::ToSchema)]
@@ -74,52 +74,6 @@ pub async fn get_payment(
 
     let payment = PaymentService::get_by_id(&pool, &id).await?;
     Ok(Json(payment))
-}
-
-#[endpoint(tags("payments"), summary = "Create payment")]
-pub async fn create_payment(
-    depot: &mut Depot,
-    body: JsonBody<CreatePaymentRequest>,
-) -> AppResult<Json<PaymentResponse>> {
-    let pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
-        .clone();
-
-    let payment = PaymentService::create(&pool, body.into_inner()).await?;
-    Ok(Json(payment))
-}
-
-#[endpoint(tags("payments"), summary = "Update payment")]
-pub async fn update_payment(
-    depot: &mut Depot,
-    id: PathParam<String>,
-    body: JsonBody<UpdatePaymentRequest>,
-) -> AppResult<Json<PaymentResponse>> {
-    let pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
-        .clone();
-
-    let payment = PaymentService::update(&pool, &id, body.into_inner()).await?;
-    Ok(Json(payment))
-}
-
-#[endpoint(tags("payments"), summary = "Delete payment")]
-pub async fn delete_payment(
-    depot: &mut Depot,
-    id: PathParam<String>,
-) -> AppResult<Json<serde_json::Value>> {
-    let pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
-        .clone();
-
-    PaymentService::delete(&pool, &id).await?;
-    Ok(Json(serde_json::json!({
-        "status": "ok",
-        "msg": "Payment deleted"
-    })))
 }
 
 #[endpoint(tags("payments"), summary = "Notify payment")]

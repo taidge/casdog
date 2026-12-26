@@ -10,7 +10,13 @@ async function startOAuthDirectory() {
   const {privateKey,publicKey}=crypto.generateKeyPairSync('rsa',{modulusLength:2048});
   const signedKid=crypto.randomUUID(),signedJwk={...publicKey.export({format:'jwk'}),kid:signedKid,use:'sig',alg:'RS256'};
   const signedCodes=new Map();
-  let identity = {}, signedIdentity={}, signedMode='valid', origin;
+  const clientSigning=crypto.generateKeyPairSync('rsa',{modulusLength:2048}),privateIdentitySigning=crypto.generateKeyPairSync('ec',{namedCurve:'secp384r1'});
+  const privateClientId='browser-private-client',privateClientKid=crypto.randomUUID(),privateIdentityKid=crypto.randomUUID();
+  const privateClientPem=clientSigning.privateKey.export({type:'pkcs8',format:'pem'}).toString();
+  const privateClientCredential=JSON.stringify({private_key:privateClientPem,algorithm:'RS256',kid:privateClientKid});
+  const privateIdentityJwk={...privateIdentitySigning.publicKey.export({format:'jwk'}),kid:privateIdentityKid,use:'sig',alg:'ES384'};
+  const privateCodes=new Map(),assertionIds=new Set();
+  let identity = {}, signedIdentity={}, signedMode='valid', privateIdentity={}, origin;
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, origin);
@@ -41,6 +47,25 @@ async function startOAuthDirectory() {
         const signature=crypto.sign('RSA-SHA256',Buffer.from(input),privateKey);if(record.mode==='bad-signature')signature[0]^=1;
         requests.push({kind:'signed-token',subject:record.identity.id,mode:record.mode,pkce:true,idTokenOnly:true,query:url.search});
         res.setHeader('Content-Type','application/json');res.end(JSON.stringify({id_token:input+'.'+signature.toString('base64url'),token_type:'Bearer'}));return;
+      }
+      if(url.pathname==='/private-issuer/.well-known/openid-configuration'&&req.method==='GET'){
+        requests.push({kind:'private-discovery'});res.setHeader('Content-Type','application/json');res.end(JSON.stringify({issuer:origin+'/private-issuer',authorization_endpoint:origin+'/private-issuer/authorize',token_endpoint:origin+'/private-issuer/token',jwks_uri:origin+'/private-issuer/jwks',id_token_signing_alg_values_supported:['ES384'],token_endpoint_auth_methods_supported:['private_key_jwt'],token_endpoint_auth_signing_alg_values_supported:['RS256'],code_challenge_methods_supported:['S256']}));return;
+      }
+      if(url.pathname==='/private-issuer/jwks'&&req.method==='GET'){
+        requests.push({kind:'private-jwks',algorithm:'ES384'});res.setHeader('Content-Type','application/json');res.end(JSON.stringify({keys:[privateIdentityJwk]}));return;
+      }
+      if(url.pathname==='/private-issuer/authorize'&&req.method==='GET'){
+        assert.equal(url.searchParams.get('client_id'),privateClientId);assert.equal(url.searchParams.get('response_type'),'code');assert.ok(url.searchParams.get('scope').split(' ').includes('openid'));assert.equal(url.searchParams.get('code_challenge_method'),'S256');
+        const nonce=url.searchParams.get('nonce');assert.ok(nonce&&nonce.length>=32);assert.ok(url.searchParams.get('code_challenge'));const redirect=new URL(url.searchParams.get('redirect_uri'));assert.equal(redirect.hostname,'localhost');assert.match(redirect.pathname,/^\/api\/auth\/[^/]+\/callback$/);
+        const code=crypto.randomUUID();privateCodes.set(code,{redirect:redirect.toString(),nonce,challenge:url.searchParams.get('code_challenge'),identity:structuredClone(privateIdentity)});requests.push({kind:'private-authorize',nonce:true});redirect.searchParams.set('code',code);redirect.searchParams.set('state',url.searchParams.get('state'));res.writeHead(302,{Location:redirect.toString()});res.end();return;
+      }
+      if(url.pathname==='/private-issuer/token'&&req.method==='POST'){
+        assert.equal(url.search,'');assert.equal(req.headers.authorization,undefined);const chunks=[];for await(const chunk of req)chunks.push(chunk);const text=Buffer.concat(chunks).toString();assert.ok(!text.includes('PRIVATE'));const data=new URLSearchParams(text);assert.equal(data.has('client_secret'),false);assert.equal(data.get('client_id'),privateClientId);assert.equal(data.get('grant_type'),'authorization_code');assert.equal(data.get('client_assertion_type'),'urn:ietf:params:oauth:client-assertion-type:jwt-bearer');
+        const parts=data.get('client_assertion').split('.');assert.equal(parts.length,3);const header=JSON.parse(Buffer.from(parts[0],'base64url')),assertion=JSON.parse(Buffer.from(parts[1],'base64url'));assert.equal(header.alg,'RS256');assert.equal(header.kid,privateClientKid);assert.ok(crypto.verify('RSA-SHA256',Buffer.from(parts[0]+'.'+parts[1]),clientSigning.publicKey,Buffer.from(parts[2],'base64url')));
+        const now=Math.floor(Date.now()/1000);assert.equal(assertion.iss,privateClientId);assert.equal(assertion.sub,privateClientId);assert.equal(assertion.aud,origin+'/private-issuer/token');assert.ok(Math.abs(now-assertion.iat)<=5);assert.equal(assertion.exp-assertion.iat,120);assert.ok(assertion.exp>now);assert.match(assertion.jti,/^[a-f0-9-]{36}$/);assert.equal(assertionIds.has(assertion.jti),false);assertionIds.add(assertion.jti);
+        const record=privateCodes.get(data.get('code'));assert.ok(record);privateCodes.delete(data.get('code'));assert.equal(data.get('redirect_uri'),record.redirect);const verifier=data.get('code_verifier');assert.ok(verifier);assert.equal(crypto.createHash('sha256').update(verifier).digest('base64url'),record.challenge);
+        const claims={iss:origin+'/private-issuer',aud:privateClientId,sub:record.identity.id,preferred_username:record.identity.username,name:record.identity.displayName,email:record.identity.email,email_verified:true,iat:now,exp:now+300,nonce:record.nonce};const jwtHeader=Buffer.from(JSON.stringify({alg:'ES384',kid:privateIdentityKid,typ:'JWT'})).toString('base64url'),payload=Buffer.from(JSON.stringify(claims)).toString('base64url'),input=jwtHeader+'.'+payload;const signature=crypto.sign('sha384',Buffer.from(input),{key:privateIdentitySigning.privateKey,dsaEncoding:'ieee-p1363'});
+        requests.push({kind:'private-token',subject:record.identity.id,clientAssertion:true,algorithm:'ES384',pkce:true,query:url.search});res.setHeader('Content-Type','application/json');res.end(JSON.stringify({id_token:input+'.'+signature.toString('base64url'),token_type:'Bearer'}));return;
       }
       if (url.pathname === '/authorize' && req.method === 'GET') {
         assert.equal(url.searchParams.get('client_id'), clientId);
@@ -84,7 +109,8 @@ async function startOAuthDirectory() {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   origin = `http://127.0.0.1:${server.address().port}`;
-  return { origin, clientId, clientSecret, requests, setIdentity(value) { identity = value; },
+  return { origin, clientId, clientSecret, privateClientId,privateClientCredential,privateClientPem,requests, setIdentity(value) { identity = value; },
+    setPrivateIdentity(value){privateIdentity=structuredClone(value);},
     setSignedIdentity(value){signedIdentity=structuredClone(value);},
     setSignedMode(value){assert.ok(['valid','wrong-nonce','bad-signature'].includes(value));signedMode=value;},
     mapping: { id: 'data.employeeId', username: 'data.login', displayName: 'data.profile.fullName',

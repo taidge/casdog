@@ -25,9 +25,6 @@ fn caller_supplied_identity_never_authenticates() {
 
 #[test]
 fn read_tlv_short_form_length() {
-    // SEQUENCE tag (0x30), length 3, value [0x01, 0x02, 0x03]
-    let data: &[u8] = &[0x30, 0x03, 0x01, 0x02, 0x03];
-
     // We use parse_negotiate_token indirectly, but the read_tlv is private.
     // Instead we verify through the public API by constructing known-bad tokens
     // and checking the error messages, which exercise the DER reader code paths.

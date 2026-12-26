@@ -16,6 +16,7 @@ const {startTransportFixture,checkTransportForms}=require('./provider-transport-
 const {configureOAuthProtocols,checkOAuthProtocols}=require('./oauth-protocol-browser.cjs');
 const {configureOidcIdentity,checkOidcIdentity}=require('./oidc-identity-browser.cjs');
 const {startCloudDirectoryFixture,checkCloudDirectories}=require('./cloud-directory-browser.cjs');
+const {checkMysqlDirectory}=require('./mysql-directory-browser.cjs');
 const {runWechatBrowser}=require('./wechat-browser.cjs');
 
 const project = path.resolve(__dirname, '..');
@@ -56,10 +57,11 @@ function browserTrace(){
 
 async function main() {
   await fs.mkdir(artifacts, { recursive: true });
+  await fs.writeFile(path.join(artifacts, 'scenarios.jsonl'), '');
   const mail = [],notificationRequests=[];
   const oauthDirectory=await startOAuthDirectory(),smtpRelay=await startSmtpRelay();
   const cloud=await startCloudStorage();
-  const cloudDirectory=await startCloudDirectoryFixture();
+
   const transportFixture=await startTransportFixture();
   const scimToken=crypto.randomBytes(24).toString('hex'),scimRequests=[];
   let scimUsers=[];
@@ -104,6 +106,7 @@ async function main() {
   let startupError;
   const serverOutput = [];
   const checks = [];
+  const suite=require('./browser-scenarios.cjs').scenarios(artifacts);
   checks.push=(...values)=>{for(const value of values)console.log(`PASS: ${value}`);return Array.prototype.push.apply(checks,values);};
   const runtimeErrors = [];
   const secretsThatMustNotBeLogged=[];
@@ -178,6 +181,31 @@ async function main() {
       assert.ok(response.ok() && value?.status !== 'error', `${method} ${endpoint} returned ${response.status()} ${JSON.stringify(value)}`);
       return value;
     }
+    async function named(collection,name) {
+      let cursor=null;
+      for(let page=1;page<=100;page++){
+        const paged=['users','syncers'].includes(collection);
+        const query=paged?new URLSearchParams({q:name,...(cursor?{cursor}:{})}):new URLSearchParams({page,page_size:100});
+        const result=await api('GET','/api/'+collection+'?'+query,undefined,admin.token);
+        const rows=result.items || result.data || result;
+        const match=rows.find(row=>row.name===name && (row.owner==='built-in'||collection==='organizations'));
+        if(match)return {data:match};
+        if(paged){cursor=result.next_cursor;if(!cursor)break;}else if(!rows.length||page*100>=result.total)break;
+      }
+      throw Error('Missing '+collection+' record '+name);
+    }
+    function configureTestUser(statement,values){
+      const url = new URL(database);
+      assert.ok(['postgresql:', 'postgres:'].includes(url.protocol) && url.pathname.length > 1);
+      const env = {...process.env};
+      const password = url.searchParams.get('password') ?? decodeURIComponent(url.password);
+      if (password) env.PGPASSWORD = password;
+      url.password = '';
+      url.searchParams.delete('password');
+      const argv=['-X','-w','-q','-d', url.toString(),'-v','ON_ERROR_STOP=1'];
+      for(const [key,value] of Object.entries(values))argv.push('-v',key+'='+value);
+      execFileSync(process.env.CASDOG_PSQL || 'psql',argv,{env,input:statement,stdio:['pipe','pipe','pipe']});
+    }
     async function fill(name, value, secret = false) {
       await page.evaluate(() => new Promise(requestAnimationFrame));
       const input = secret ? page.getByLabel(name, { exact: true }) : page.getByRole('textbox', { name, exact: true });
@@ -214,54 +242,7 @@ async function main() {
     await fill('Password', '123', true);
     await page.getByRole('button', {name:'Sign in', exact:true}).last().click();
     await page.getByRole('heading', {name:'Identity and access management'}).waitFor();
-    await navigate('API keys','API keys');
-    await fill('Key name',`user-key-${suffix}`);
-    await page.getByRole('button',{name:'Save API key',exact:true}).click();
-    await page.getByText('API key saved.',{exact:true}).waitFor();
-    const accessKey=await page.getByRole('textbox',{name:'Access key',exact:true}).inputValue();
-    const accessSecret=await page.getByLabel('Access secret',{exact:true}).inputValue();
-    secretsThatMustNotBeLogged.push(accessSecret);
-    const keyHeaders={Authorization:`Basic ${Buffer.from(`${accessKey}:${accessSecret}`).toString('base64')}`};
-    assert.ok((await context.request.get(`${origin}/api/users`,{headers:keyHeaders})).ok());
-    assert.ok((await context.request.get(`${origin}/api/users?${new URLSearchParams({accessKey,accessSecret})}`)).ok());
-    const disabled=page.waitForResponse(response=>response.url().endsWith('/api/update-key'));
-    const disabledReload=page.waitForResponse(response=>response.url().includes('/api/get-key?')&&response.request().method()==='GET');
-    await page.getByRole('combobox',{name:'Key state',exact:true}).selectOption('Inactive');
-    await page.evaluate(()=>new Promise(requestAnimationFrame));
-    await page.getByRole('button',{name:'Save API key',exact:true}).click();
-    assert.ok((await disabled).ok());
-    assert.equal((await (await disabledReload).json()).data.state,'Inactive');
-    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-    await page.waitForFunction(()=>Array.from(document.querySelectorAll('button')).some(button=>button.textContent==='Save API key'&&button.getAttribute('aria-busy')==='false'));
-    assert.equal((await context.request.get(`${origin}/api/users`,{headers:keyHeaders})).status(),401);
-    const enabled=page.waitForResponse(response=>response.url().endsWith('/api/update-key'));
-    const enabledReload=page.waitForResponse(response=>response.url().includes('/api/get-key?')&&response.request().method()==='GET');
-    await page.getByRole('combobox',{name:'Key state',exact:true}).selectOption('Active');
-    await page.evaluate(()=>new Promise(requestAnimationFrame));
-    await page.getByRole('button',{name:'Save API key',exact:true}).click();
-    assert.ok((await enabled).ok());
-    assert.equal((await (await enabledReload).json()).data.state,'Active');
-    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-    await page.waitForFunction(()=>Array.from(document.querySelectorAll('button')).some(button=>button.textContent==='Save API key'&&button.getAttribute('aria-busy')==='false'));
-    assert.ok((await context.request.get(`${origin}/api/users`,{headers:keyHeaders})).ok());
-    await page.getByRole('button',{name:'Delete API key',exact:true}).click();
-    await page.getByText('API key deleted.',{exact:true}).waitFor();
-    assert.equal((await context.request.get(`${origin}/api/users`,{headers:keyHeaders})).status(),401);
-    checks.push('API key UI creates real credentials; Basic/query authenticate without JWT and disable/delete revoke immediately');
-    await navigate('Site settings','Site settings');
-    await page.getByRole('button',{name:'Load site settings',exact:true}).click();
-    await page.getByText('Site settings loaded.',{exact:true}).waitFor();
-    const previousSettings=(await api('GET','/api/get-setting',undefined,admin.token)).data;
-    const previousPool=previousSettings.runtime.generation,desiredOpen=previousSettings.runtime.effectiveMaxOpen===8?9:8;
-    await fill('Audit retention days','30');
-    await fill('Maximum open connections',String(desiredOpen));await fill('Maximum idle connections','1');await fill('Connection lifetime (seconds)','60');
-    await page.getByRole('button',{name:'Save site settings',exact:true}).click();
-    await page.getByText('Audit retention and connection pool settings are active.',{exact:true}).waitFor();
-    const poolSettings=(await api('GET','/api/get-setting',undefined,admin.token)).data;
-    assert.equal(poolSettings.recordRetentionDays,30);assert.equal(poolSettings.runtime.poolSettingsApplied,true);
-    assert.equal(poolSettings.runtime.effectiveMaxOpen,desiredOpen);assert.equal(poolSettings.runtime.effectiveMaxIdle,1);assert.notEqual(poolSettings.runtime.generation,previousPool);
-    await page.screenshot({path:path.join(artifacts,'site-settings.png'),fullPage:true});
-    checks.push('Global settings UI applies real SQLx and Diesel pool limits to a new generation while retaining active audit retention');
+    await require('./administration-browser.cjs')({page,fill,navigate,api,admin,suffix,checks,context,origin,artifacts,secretsThatMustNotBeLogged});
     scimUsers=[{schemas:['urn:ietf:params:scim:schemas:core:2.0:User'],id:`scim-id-${suffix}`,userName:`scim-ui-${suffix}`,displayName:'SCIM browser user',active:true,title:'SCIM engineer',locale:'en',preferredLanguage:'en',addresses:[{primary:true,formatted:'Browser work address',locality:'Shanghai',region:'SH'}]}];
     secretsThatMustNotBeLogged.push(scimToken);
     await navigate('Syncers','Syncers');
@@ -273,7 +254,7 @@ async function main() {
     await page.getByRole('button',{name:`browser-scim-${suffix}`,exact:true}).click();
     await page.getByRole('button',{name:'Run selected syncer',exact:true}).click();
     await page.getByText('Synchronization completed.',{exact:false}).waitFor();
-    const scimAccount=(await api('GET',`/api/get-user?id=built-in/scim-ui-${suffix}`,undefined,admin.token)).data;
+    const scimAccount=(await named('users',`scim-ui-${suffix}`)).data;
     const scimProfile=await api('GET',`/api/users/${scimAccount.id}`,undefined,admin.token);
     assert.equal(scimProfile.title,'SCIM engineer');assert.equal(scimProfile.location,'Shanghai');assert.equal(scimProfile.region,'SH');
     assert.deepEqual(scimProfile.address,['Browser work address']);assert.ok(scimRequests.includes(`Bearer ${scimToken}`));
@@ -291,7 +272,7 @@ async function main() {
     await page.getByRole('button',{name:`browser-ad-${suffix}`,exact:true}).click();
     const runAd=async()=>{const completed=page.waitForResponse(response=>/\/api\/syncers\/[^/]+\/run$/.test(new URL(response.url()).pathname)&&response.request().method()==='POST');await page.getByRole('button',{name:'Run selected syncer',exact:true}).click();const response=await completed;assert.ok(response.ok(),await response.text());await page.getByText('Synchronization completed.',{exact:false}).waitFor();};
     await runAd();
-    const adAccount=(await api('GET',`/api/get-user?id=built-in/${adState.name}`,undefined,admin.token)).data;
+    const adAccount=(await named('users',`${adState.name}`)).data;
     assert.equal(adAccount.externalId||adAccount.external_id,adGuid);
     adState={...adState,name:`ad-renamed-${suffix}`,dn:'cn=renamed,ou=moved,dc=example,dc=test',disabled:true};
     await runAd();
@@ -299,35 +280,13 @@ async function main() {
     assert.equal(movedAd.name,adState.name);assert.equal(movedAd.is_forbidden,true);assert.equal(movedAd.external_id,adGuid);
     await page.screenshot({path:path.join(artifacts,'ad-syncer.png'),fullPage:true});
     checks.push('Active Directory configured through the directory form imports binary GUID, then preserves its user UUID across DN/name moves and applies the account-disabled bit');
-    await checkCloudDirectories({page,navigate,fill,api,admin,checks,fixture:cloudDirectory,suffix,secrets:secretsThatMustNotBeLogged});
-    for(const [kind,label,secret] of [['Azure Blob','azure',cloud.key],['Google Cloud Storage','gcs',JSON.stringify(cloud.serviceAccount)],['MinIO','minio','browser-minio-secret']]){
-      const providerName=`browser-${label}-${suffix}`,display=`Browser ${label} storage`;
-      secretsThatMustNotBeLogged.push(secret);
-      await navigate('Providers','Providers');await page.getByRole('button',{name:'New resource',exact:true}).click();
-      await page.getByRole('combobox',{name:'Category',exact:true}).selectOption({label:'Storage'});
-      await page.getByRole('combobox',{name:'Type',exact:true}).selectOption({label:kind});
-      await fill('Owner','built-in');await fill('Name',providerName);await fill('Display name',display);
-      await fill('Client ID / API key',label==='azure'?'browseraccount':'browser-access');await fill('Client secret',secret,true);
-      await fill('Bucket / container','browser-fixtures');await fill('Storage region','us-east-1');await fill('Storage path prefix','ui-prefix');
-      if(label==='minio')await fill('Endpoint URL / paths',cloud.origin);
-      else await fill('Metadata (JSON)',JSON.stringify({storageApiEndpoint:cloud.origin}));
-      await page.getByRole('button',{name:'Save resource',exact:true}).click();await page.getByText('Resource saved.',{exact:true}).waitFor();
-      await page.getByRole('button',{name:display,exact:true}).click();assert.ok(['','***'].includes(await page.getByLabel('Client secret',{exact:true}).inputValue()));
-      await fill('Display name',display+' edited');
-      await page.getByRole('button',{name:'Save resource',exact:true}).click();await page.getByText('Resource saved.',{exact:true}).waitFor();
-      const filename=`browser-${label}-${suffix}.txt`,payload=Buffer.from(`Real ${kind} browser storage bytes`);
-      const upload=await context.request.post(`${origin}/api/upload-resource`,{headers:{Authorization:`Bearer ${admin.token}`},multipart:{owner:'built-in',provider:`built-in/${providerName}`,file:{name:filename,mimeType:'text/plain',buffer:payload}}});
-      assert.ok(upload.ok(),await upload.text());
-      const resource=(await api('GET','/api/resources',undefined,admin.token)).data.find(value=>value.file_name===filename);assert.ok(resource);
-      await navigate('Resources','Resources');await fill('Filter resources',filename);await page.getByRole('button',{name:resource.name,exact:true}).click();
-      const freshResponse=page.waitForResponse(response=>response.url().includes(`/api/resource-url/${resource.id}`));
-      await page.getByRole('button',{name:'Get fresh resource URL',exact:true}).click();const fresh=await(await freshResponse).json();assert.ok(fresh.url);assert.equal(fresh.access,label==='minio'?'proxy':'signed');
-      const [download]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'Download selected resource',exact:true}).click()]);
-      const downloaded=await download.createReadStream();const chunks=[];for await(const chunk of downloaded)chunks.push(chunk);assert.deepEqual(Buffer.concat(chunks),payload);
-      await page.getByRole('button',{name:'Delete selected resource',exact:true}).click();await page.getByText('Resource deleted.',{exact:true}).waitFor();
-      assert.ok(!(await api('GET','/api/resources',undefined,admin.token)).data.some(value=>value.id===resource.id));
-      checks.push(`${kind} provider saves through the UI without exposing or clearing credentials; real upload, fresh access URL, bearer-backed browser download and remote object deletion succeed`);
-    }
+    await suite.run('cloud',async()=>{
+      const fixture=await startCloudDirectoryFixture();
+      try {await checkCloudDirectories({page,navigate,fill,api,admin,checks,fixture,suffix,secrets:secretsThatMustNotBeLogged});}
+      finally {await fixture.close();}
+    });
+    await suite.run('mysql',()=>checkMysqlDirectory({page,navigate,fill,api,admin,checks,suffix,secrets:secretsThatMustNotBeLogged}),!process.env.CASDOG_TEST_MYSQL_CONFIG && 'Missing CASDOG_TEST_MYSQL_CONFIG');
+    await require('./storage-browser.cjs')({page,fill,navigate,api,admin,suffix,checks,cloud,context,origin,secretsThatMustNotBeLogged});
     const oauthProviderName=`browser-custom-oauth-${suffix}`,oauthDisplay='Browser Custom OAuth',oauthSecondary=crypto.randomBytes(24).toString('hex');
     secretsThatMustNotBeLogged.push(oauthDirectory.clientSecret,oauthSecondary,smtpRelay.password);
     await navigate('Providers','Providers');await page.getByRole('button',{name:'New resource',exact:true}).click();
@@ -382,7 +341,7 @@ async function main() {
     checks.push('Notification metadata and secondary headers remain masked and effective after ordinary UI edits; default receiver and credential precedence reach the real server, and explicit clear removes the previous secrets');
     await checkTransportForms({page,api,admin,fill,saveProvider,suffix,checks,fixture:transportFixture,secrets:secretsThatMustNotBeLogged});
     const oauthProtocols=await configureOAuthProtocols({page,fill,saveProvider,api,admin,suffix,fixture:oauthDirectory});
-    const signedOidc=await configureOidcIdentity({page,fill,saveProvider,api,admin,suffix,fixture:oauthDirectory});
+    const signedOidc=await suite.prepare('oidc',()=>configureOidcIdentity({page,fill,saveProvider,api,admin,suffix,fixture:oauthDirectory}));
     const keytab=kerberos.keytab;secretsThatMustNotBeLogged.push(keytab);
     const organizationRecord=(await api('GET','/api/organizations',undefined,admin.token)).data.find(value=>value.name==='built-in');
     await navigate('Organizations','Organizations');await page.getByRole('button',{name:organizationRecord.display_name||organizationRecord.name,exact:true}).click();
@@ -392,7 +351,7 @@ async function main() {
     await saveKerberos();
     await page.waitForFunction(()=>document.querySelector('input[aria-label="Kerberos keytab (base64)"]')?.value==='***');
     await fill('Kerberos KDC host',`localhost:${kerberos.port}`);await saveKerberos();
-    const kerberosOrg=await api('GET','/api/get-organization?id=admin/built-in',undefined,admin.token);assert.equal(kerberosOrg.data.kerberosKeytab,'***');
+    const kerberosOrg=await named('organizations','built-in');assert.equal(kerberosOrg.data.kerberos_keytab,'***');
     const challengeContext=await browser.newContext(),challengePage=await challengeContext.newPage();
     try {
       await challengePage.goto(origin);await challengePage.getByRole('button',{name:'Sign in',exact:true}).first().click();
@@ -451,14 +410,14 @@ async function main() {
     await fill('Installation name', `market-app-${suffix}`);
     await page.getByRole('button', {name:'Install integration',exact:true}).click();
     await page.getByText('Integration installed.',{exact:true}).waitFor();
-    const installedApp = await api('GET', `/api/get-application?id=built-in/market-app-${suffix}`, undefined, admin.token);
+    const installedApp = await named('applications',`market-app-${suffix}`);
     assert.ok(installedApp.data.id);
-    assert.deepEqual(JSON.parse(installedApp.data.redirectUris || installedApp.data.redirect_uris), ['https://browser.example.test/callback']);
+    assert.deepEqual(JSON.parse(installedApp.data.redirect_uris), ['https://browser.example.test/callback']);
     await navigate('API keys','API keys');
     await fill('Reviewed application ID or owner/name',`built-in/market-app-${suffix}`);
     await page.getByRole('button',{name:'Trust static application',exact:true}).click();
     await page.getByText('Static application credentials trusted.',{exact:true}).waitFor();
-    const applicationHeaders={Authorization:`Basic ${Buffer.from(`${installedApp.data.clientId}:${installedApp.data.clientSecret}`).toString('base64')}`};
+    const applicationHeaders={Authorization:`Basic ${Buffer.from(`${installedApp.data.client_id}:${installedApp.data.client_secret}`).toString('base64')}`};
     assert.ok((await context.request.get(`${origin}/api/get-global-users`,{headers:applicationHeaders})).ok());
     assert.equal((await context.request.get(`${origin}/api/get-account`,{headers:applicationHeaders})).status(),403);
     checks.push('Reviewed static application authenticates its virtual administrator while user-session endpoints reject it');
@@ -471,12 +430,12 @@ async function main() {
     await fill('Link to application (optional)', `market-app-${suffix}`);
     await page.getByRole('button', {name:'Install integration',exact:true}).click();
     await page.getByText('Integration installed.',{exact:true}).waitFor();
-    const linkedApp = await api('GET', `/api/get-application?id=built-in/market-app-${suffix}`, undefined, admin.token);
+    const linkedApp = await named('applications',`market-app-${suffix}`);
     assert.ok(linkedApp.data.providers.some(value => value.name === `market-provider-${suffix}`));
     await page.screenshot({path:path.join(artifacts, 'marketplace-installed.png'), fullPage:true});
     await page.getByRole('button', {name:`Uninstall built-in/market-provider-${suffix}`,exact:true}).click();
     await page.getByText('Integration uninstalled.',{exact:true}).waitFor();
-    const unlinkedApp = await api('GET', `/api/get-application?id=built-in/market-app-${suffix}`, undefined, admin.token);
+    const unlinkedApp = await named('applications',`market-app-${suffix}`);
     assert.deepEqual(unlinkedApp.data.providers, []);
     const themedRef=`built-in/market-app-${suffix}`;
     const originalBrand=(await api('GET',`/api/auth/branding?application=${encodeURIComponent(themedRef)}`)).data;
@@ -502,7 +461,7 @@ async function main() {
     await page.setViewportSize({width:1440,height:1000});
     await navigate('Sign up','Create account');await fill('Application',themedRef);
     await page.waitForFunction(()=>getComputedStyle(document.querySelector('.main h2')).color==='rgb(13, 75, 125)');
-    await navigate('Authorize','Authorize application');await fill('Client ID',installedApp.data.clientId);
+    await navigate('Authorize','Authorize application');await fill('Client ID',installedApp.data.client_id);
     await page.waitForFunction(()=>getComputedStyle(document.querySelector('.main h2')).color==='rgb(13, 75, 125)');
     await navigate('Marketplace','Marketplace integrations');
     assert.equal(await page.locator('.casdog-auth-root').count(),0);
@@ -560,121 +519,9 @@ async function main() {
     await fill('Current password',password,true);await page.getByRole('button',{name:`Unlink ${oauthDisplay} reviewed`,exact:true}).click();await page.getByText('Account unlinked.',{exact:true}).waitFor();assert.equal((await api('GET','/api/get-account',undefined,token)).provider_ids?.[`oauth:${createdOAuth.id}`],undefined);
     checks.push('Existing local account links a distinct mapped OAuth subject through the real authorization server and explicitly unlinks it with password proof without changing the local user UUID');
     token=await checkOAuthProtocols({page,fill,signIn,password,api,checks,fixture:oauthDirectory,configured:oauthProtocols,suffix});
-    token=await checkOidcIdentity({page,fill,signIn,password,api,admin,checks,fixture:oauthDirectory,configured:signedOidc,suffix});
+    token=await suite.run('oidc',()=>checkOidcIdentity({page,fill,signIn,password,api,admin,checks,fixture:oauthDirectory,configured:signedOidc,suffix})) ?? token;
 
-    const wallet=await api('POST','/api/providers',{owner:'built-in',name:`browser-wallet-${suffix}`,display_name:'Browser wallet',category:'Payment',type:'Balance'},admin.token);
-    const billingRole=await api('POST','/api/roles',{owner:'built-in',name:`browser-paid-${suffix}`,display_name:'Browser paid member',is_enabled:true},admin.token);
-    const billingPlan=await api('POST','/api/plans',{owner:'built-in',name:`browser-plan-${suffix}`,display_name:'Browser subscription',price_per_month:4.5,price_per_year:45,currency:'USD',role:billingRole.id,is_enabled:true},admin.token);
-    const billingPricing=await api('POST','/api/pricings',{owner:'built-in',name:`browser-pricing-${suffix}`,display_name:'Browser pricing',plans:JSON.stringify([billingPlan.id]),is_enabled:true},admin.token);
-    await api('POST','/api/products',{owner:'built-in',name:`browser-plan-product-${suffix}`,display_name:'Browser premium plan',plan_id:billingPlan.id,price:4.5,currency:'USD',quantity:-1,state:'Active'},admin.token);
-    await api('POST','/api/update-user',{owner:'built-in',name:username,balance:20,balance_currency:'USD'},admin.token);
-    await navigate('Store','Store and subscriptions');
-    await page.getByRole('button',{name:'Select Browser premium plan',exact:true}).click();
-    await page.getByRole('combobox',{name:'Payment provider',exact:true}).selectOption(wallet.id);
-    await page.getByRole('combobox',{name:'Plan pricing',exact:true}).selectOption(billingPricing.id);
-    await page.getByRole('combobox',{name:'Billing period',exact:true}).selectOption('yearly');
-    await page.getByText('Plan price: 45.00 USD',{exact:true}).waitFor();
-    await page.getByRole('combobox',{name:'Billing period',exact:true}).selectOption('monthly');
-    await page.getByRole('button',{name:'Confirm purchase',exact:true}).click();
-    await page.getByText('Purchase paid. Your balance and subscriptions have been refreshed.',{exact:true}).waitFor();
-    await page.getByText('Wallet balance: 15.5 USD',{exact:true}).waitFor();
-    let owned=await api('GET','/api/store/purchases',undefined,token);
-    assert.equal(owned.data.length,1);assert.equal(owned.data[0].state,'Paid');assert.equal(owned.subscriptions.length,1);
-    checks.push('Ordinary user purchases a real priced subscription through the store UI; wallet, paid history and subscription persist');
-    const noConsent=page.getByRole('button',{name:'Enable renewal',exact:true});
-    await noConsent.click();
-    await page.getByText('Confirm renewal authorization before enabling.',{exact:true}).waitFor();
-    await page.getByRole('checkbox',{name:'I authorize renewal at this price',exact:true}).check();
-    await page.getByRole('button',{name:'Enable renewal',exact:true}).click();
-    await page.getByText('Renewal authorization saved.',{exact:true}).waitFor();
-    await page.getByRole('button',{name:'Disable renewal',exact:true}).waitFor();
-    owned=await api('GET','/api/store/purchases',undefined,token);
-    assert.equal(owned.subscriptions[0].renewal.enabled,true);assert.equal(owned.subscriptions[0].renewal.max_amount_cents,450);
-    await page.screenshot({path:path.join(artifacts,'store-renewal.png'),fullPage:true});
-    await page.getByRole('button',{name:'Disable renewal',exact:true}).click();
-    await page.getByText('Future renewals disabled.',{exact:true}).waitFor();
-    owned=await api('GET','/api/store/purchases',undefined,token);assert.equal(owned.subscriptions[0].renewal.enabled,false);
-    checks.push('Store renewal requires explicit beneficiary consent at the displayed price cap and persists enable/disable without authorizing an administrator to spend for another user');
-
-    await api('PUT',`/api/pricings/${billingPricing.id}`,{is_invite_only:true,users:['another-invited-user']},admin.token);
-    let blockedPurchaseRequests=0;
-    const countBlockedPurchase=request=>{if(new URL(request.url()).pathname==='/api/buy-product')blockedPurchaseRequests++;};
-    page.on('request',countBlockedPurchase);
-    await page.getByRole('button',{name:'Refresh store',exact:true}).click();
-    await page.getByRole('button',{name:'Select Browser premium plan',exact:true}).click();
-    assert.equal(await page.getByRole('combobox',{name:'Plan pricing',exact:true}).locator('option').count(),0);
-    await page.getByRole('button',{name:'Confirm purchase',exact:true}).click();
-    await page.getByText('No enabled pricing is available for this plan.',{exact:true}).waitFor();
-    assert.equal(blockedPurchaseRequests,0);page.off('request',countBlockedPurchase);
-    await api('PUT',`/api/pricings/${billingPricing.id}`,{users:[username]},admin.token);
-    await page.getByRole('button',{name:'Refresh store',exact:true}).click();
-    await page.getByRole('button',{name:'Select Browser premium plan',exact:true}).click();
-    assert.equal(await page.getByRole('combobox',{name:'Plan pricing',exact:true}).inputValue(),billingPricing.id);
-    const invitedCatalog=await api('GET','/api/store/catalog',undefined,token);
-    assert.ok(invitedCatalog.pricings.some(pricing=>pricing.id===billingPricing.id));
-    assert.ok(invitedCatalog.pricings.every(pricing=>!Object.hasOwn(pricing,'users')));
-    checks.push('Invite-only pricing disappears for an uninvited user, prevents checkout without a request, reappears after invitation and never exposes its username whitelist');
-
-    const developmentGateway=await api('POST','/api/providers',{owner:'built-in',name:`browser-development-payment-${suffix}`,display_name:'Development gateway',category:'Payment',type:'Dummy'},admin.token);
-    await api('POST','/api/products',{owner:'built-in',name:`browser-recharge-${suffix}`,display_name:'Browser wallet recharge',is_recharge:true,recharge_options:[5,10],disable_custom_recharge:true,price:0,currency:'USD',quantity:-1,state:'Active'},admin.token);
-    await page.getByRole('button',{name:'Refresh store',exact:true}).click();
-    await page.getByRole('button',{name:'Select Browser wallet recharge',exact:true}).click();
-    assert.equal(await page.getByRole('combobox',{name:'Payment provider',exact:true}).locator('option').evaluateAll(options=>options.some(option=>option.textContent==='Browser wallet')),false);
-    assert.equal(await page.getByRole('textbox',{name:'Recharge amount',exact:true}).count(),0);
-    await page.getByRole('combobox',{name:'Payment provider',exact:true}).selectOption(developmentGateway.id);
-    await page.getByRole('combobox',{name:'Recharge option',exact:true}).selectOption('10');
-    await page.getByRole('button',{name:'Confirm purchase',exact:true}).click();
-    await page.getByText('Purchase created. Continue payment or refresh its status in Your purchases.',{exact:true}).waitFor();
-    owned=await api('GET','/api/store/purchases',undefined,token);
-    const pending=owned.data.find(order=>order.kind==='recharge');assert.ok(pending);
-    assert.ok(pending.payment_id);
-    // The post-checkout purchase reload must render its pending state before a
-    // separate client settles it; otherwise that reload can already show Paid.
-    await page.getByRole('button',{name:`Refresh payment ${pending.id}`,exact:true}).waitFor();
-    await api('POST','/api/notify-payment',{id:pending.payment_id,state:'Paid'},admin.token);
-    await page.getByRole('button',{name:`Refresh payment ${pending.id}`,exact:true}).click();
-    await page.getByText('Payment refreshed.',{exact:true}).waitFor();
-    await page.getByText('Wallet balance: 25.5 USD',{exact:true}).waitFor();
-    owned=await api('GET','/api/store/purchases',undefined,token);assert.equal(owned.data.find(order=>order.id===pending.id).state,'Paid');
-    await page.screenshot({path:path.join(artifacts,'store-purchases.png'),fullPage:true});
-    await page.setViewportSize({width:390,height:844});
-    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
-    await page.screenshot({path:path.join(artifacts,'store-mobile.png'),fullPage:true});
-    await page.setViewportSize({width:1440,height:1000});
-    checks.push('Store recharge excludes self-funding wallet, restricts configured amounts and reflects an administrator-settled development payment exactly once');
-    const cartA=await api('POST','/api/products',{owner:'built-in',name:`browser-cart-a-${suffix}`,display_name:'Browser cart item A',price:2,currency:'USD',quantity:5,state:'Active'},admin.token);
-    const cartB=await api('POST','/api/products',{owner:'built-in',name:`browser-cart-b-${suffix}`,display_name:'Browser cart item B',price:3,currency:'USD',quantity:5,state:'Active'},admin.token);
-    await page.getByRole('button',{name:'Refresh store',exact:true}).click();
-    await page.getByRole('button',{name:'Select Browser cart item A',exact:true}).click();
-    await fill('Cart quantity','2');await page.getByRole('button',{name:'Add to cart',exact:true}).click();
-    await page.getByText('Added to your cart. Open Shopping cart to review and place one order.',{exact:true}).waitFor();
-    await page.getByRole('button',{name:'Select Browser cart item B',exact:true}).click();
-    await page.getByRole('button',{name:'Add to cart',exact:true}).click();
-    await page.getByText('Added to your cart. Open Shopping cart to review and place one order.',{exact:true}).waitFor();
-    await navigate('Shopping cart','Shopping cart');
-    await page.getByText('Cart total: 7.00 USD',{exact:true}).waitFor();
-    await fill('Quantity for Browser cart item A','3');
-    await page.getByRole('button',{name:'Update quantity for Browser cart item A',exact:true}).click();
-    await page.getByText('Cart total: 9.00 USD',{exact:true}).waitFor();
-    await page.reload();await navigate('Shopping cart','Shopping cart');
-    await page.getByText('Cart total: 9.00 USD',{exact:true}).waitFor();
-    const cartBefore=(await api('GET','/api/store/cart',undefined,token)).data;
-    assert.equal(cartBefore.items.length,2);
-    await page.getByRole('combobox',{name:'Cart payment provider',exact:true}).selectOption(wallet.id);
-    await page.evaluate(()=>new Promise(requestAnimationFrame));
-    await page.getByRole('button',{name:'Place cart order',exact:true}).click();
-    await page.getByText('Cart order paid. Open Store to view your purchase and benefits.',{exact:true}).waitFor();
-    await page.getByText('Your cart is empty.',{exact:true}).waitFor();
-    owned=await api('GET','/api/store/purchases',undefined,token);
-    const cartOrder=owned.data.find(order=>order.kind==='cart');
-    assert.ok(cartOrder);assert.equal(cartOrder.state,'Paid');assert.equal(cartOrder.price,9);
-    assert.equal(cartOrder.lines.length,2);assert.equal(owned.data.length,3);assert.equal(owned.wallet.balance,16.5);
-    await api('POST',`/api/pay-order?id=${cartOrder.id}`,undefined,token);
-    assert.equal((await api('GET','/api/store/purchases',undefined,token)).wallet.balance,16.5);
-    assert.equal((await api('GET',`/api/products/${cartA.id}`,undefined,admin.token)).quantity,2);
-    assert.equal((await api('GET',`/api/products/${cartB.id}`,undefined,admin.token)).quantity,4);
-    await page.screenshot({path:path.join(artifacts,'cart-paid.png'),fullPage:true});
-    checks.push('Persistent multi-SKU cart survives browser reload, edits quantity, creates one paid order and debits the wallet and finite stock exactly once');
+    await require('./store-browser.cjs')({page,fill,navigate,api,admin,suffix,username,token,checks,artifacts,configureTestUser});
     await navigate('Account','Account settings');
 
     const loginApplication=await api('POST','/api/applications',{
@@ -687,7 +534,7 @@ async function main() {
       host:directory.url,disable_ssl:true,client_id:'cn=service,dc=example,dc=test',client_secret:'search-password',
       metadata:JSON.stringify({base_dn:'dc=example,dc=test',filter:'(objectClass=person)',filter_fields:['uid']}),
     },admin.token);
-    await api('POST','/api/update-user',{owner:'built-in',name:username,ldap:directoryProvider.id},admin.token);
+    configureTestUser("UPDATE users SET ldap=:'provider' WHERE owner='built-in' AND name=:'username';",{username,provider:directoryProvider.id});
     await page.getByRole('button',{name:'Sign out',exact:true}).click();
     await page.getByRole('heading',{name:'Sign in',exact:true}).waitFor();
     await page.getByRole('combobox',{name:'Sign-in method',exact:true}).selectOption('email');
@@ -952,6 +799,7 @@ async function main() {
     checks.push(...await runWechatBrowser({browser,database,artifacts,fixtureExecutable:path.join(metadata.target_directory,'debug','examples',process.platform==='win32'?'wechat_browser_fixture.exe':'wechat_browser_fixture')}));
     assert.deepEqual(runtimeErrors, []);
     for(const secret of secretsThatMustNotBeLogged)assert.ok(!serverOutput.join('').includes(secret),'Request tracing must omit query secrets');
+    suite.finish();
     await fs.writeFile(path.join(artifacts, 'results.json'), JSON.stringify({ passed: true, checks, runtimeErrors, apiInterception: false }, null, 2));
     console.log(`Real backend browser E2E passed (${checks.length} checks)`);
   } catch (error) {
@@ -972,7 +820,7 @@ async function main() {
     if (runtimeImage) await fs.unlink(runtimeImage).catch(() => {});
     await fs.writeFile(path.join(artifacts, 'server.log'), serverOutput.join(''));
     await new Promise(resolve => mailServer.close(resolve));
-    await directory.close();await adDirectory.close();await cloud.close();await cloudDirectory.close();await transportFixture.close();await oauthDirectory.close();await smtpRelay.close();
+    await directory.close();await adDirectory.close();await cloud.close();await transportFixture.close();await oauthDirectory.close();await smtpRelay.close();
   }
 }
 

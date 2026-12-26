@@ -17,7 +17,6 @@ const USERS: usize = 100_000;
 const GROUPS: usize = 10_000;
 const MEMBERS: usize = 200_000;
 const PAGE: usize = 8 * 1024 * 1024;
-const TOTAL: usize = 64 * 1024 * 1024;
 const SCOPE: &str = "https://www.googleapis.com/auth/admin.directory.user.readonly https://www.googleapis.com/auth/admin.directory.group.readonly";
 fn invalid(message: &str) -> AppError {
     AppError::Validation(message.into())
@@ -317,15 +316,17 @@ impl CloudSource {
         }
         Ok(columns)
     }
-    pub async fn snapshot(conn: &mut PgConnection, s: &Syncer) -> AppResult<CloudSnapshot> {
+    pub(crate) async fn snapshot_staged(
+        stage: &super::syncer_cloud_stage::CloudStage,
+    ) -> AppResult<CloudSnapshot> {
+        let s = &stage.syncer;
         Self::validate(s)?;
         let settings = Self::settings(s)?;
-        let binding = super::syncer_network_service::network_binding_conn(conn, s).await?;
+        let binding = stage.binding.clone();
         let mut reader = Reader {
-            conn,
+            stage,
             s,
-            bytes: 0,
-            requests: 0,
+            sequence: 0,
             binding,
         };
         let form = if let Some(a) = &settings.account {
@@ -430,6 +431,7 @@ impl CloudSource {
             let mut group_ids = HashSet::new();
             let mut group_emails = HashSet::new();
             let mut memberships = 0;
+            let mut children: HashMap<String, HashSet<String>> = HashMap::new();
             for group in reader
                 .google_list(endpoint, "groups", "admin#directory#groups", GROUPS, &token)
                 .await?
@@ -479,6 +481,8 @@ impl CloudSource {
                     }
                     if kind == "USER" && ids.contains(&mid) {
                         members.insert(mid);
+                    } else if kind == "GROUP" {
+                        children.entry(id.clone()).or_default().insert(mid);
                     }
                 }
                 let mut name = text(&group, "name")?;
@@ -492,6 +496,7 @@ impl CloudSource {
                     members,
                 });
             }
+            expand_nested_groups(&mut groups, &children)?;
             let membership_by_user: HashMap<String, Vec<String>> =
                 groups.iter().fold(HashMap::new(), |mut map, g| {
                     for id in &g.members {
@@ -541,23 +546,198 @@ fn optional_cursor(value: &Value, key: &str) -> AppResult<String> {
     }
     Ok(token)
 }
+/// Persist only the supported directory schema, never arbitrary remote fields
+/// (which could contain credentials or authentication envelopes).
+fn sanitize_page(s: &Syncer, url: &Url, value: &Value) -> AppResult<Value> {
+    let settings = CloudSource::settings(s)?;
+    if url.origin() != settings.api.origin()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid(
+            "Cloud directory page left its configured API origin",
+        ));
+    }
+    let azure = s.syncer_type == "Azure AD";
+    let field = if azure {
+        "value"
+    } else if url.path().ends_with("/members") {
+        "members"
+    } else if url.path().ends_with("/groups") {
+        "groups"
+    } else {
+        "users"
+    };
+    let kind = format!("admin#directory#{field}");
+    if azure {
+        if url.path() != join(&settings.api, "users")?.path() {
+            return Err(invalid("Invalid staged Graph users path"));
+        }
+    } else if value
+        .get("kind")
+        .is_some_and(|v| v.as_str() != Some(kind.as_str()))
+        || value.get(field).is_none() && value.get("kind").is_none()
+    {
+        return Err(invalid("Invalid Google directory collection page"));
+    }
+    let items = match value.get(field) {
+        Some(Value::Array(items)) => items.as_slice(),
+        None if !azure => &[],
+        _ => return Err(invalid("Invalid cloud directory collection")),
+    };
+    let mut filtered = Vec::with_capacity(items.len());
+    for item in items {
+        let fields: &[&str] = if azure {
+            azure_user(item)?;
+            &[
+                "id",
+                "userPrincipalName",
+                "displayName",
+                "givenName",
+                "surname",
+                "mail",
+                "mobilePhone",
+                "jobTitle",
+                "officeLocation",
+                "preferredLanguage",
+                "accountEnabled",
+            ]
+        } else if field == "users" {
+            google_user(item)?;
+            &[
+                "id",
+                "primaryEmail",
+                "name",
+                "suspended",
+                "isAdmin",
+                "creationTime",
+                "thumbnailPhotoUrl",
+            ]
+        } else if field == "groups" {
+            identity(text(item, "id")?)?;
+            if !email(&text(item, "email")?) {
+                return Err(invalid("Invalid Google group email"));
+            }
+            text(item, "name")?;
+            &["id", "email", "name"]
+        } else {
+            identity(text(item, "id")?)?;
+            if !matches!(
+                text(item, "type")?.as_str(),
+                "USER" | "GROUP" | "CUSTOMER" | "EXTERNAL"
+            ) {
+                return Err(invalid("Unsupported Google group member type"));
+            }
+            &["id", "type"]
+        };
+        let mut row = Map::new();
+        for key in fields {
+            if let Some(value) = item.get(*key) {
+                row.insert((*key).into(), value.clone());
+            }
+        }
+        if let Some(Value::Object(name)) = row.get_mut("name") {
+            name.retain(|k, _| matches!(k.as_str(), "fullName" | "givenName" | "familyName"));
+        }
+        filtered.push(Value::Object(row));
+    }
+    let cursor_key = if azure {
+        "@odata.nextLink"
+    } else {
+        "nextPageToken"
+    };
+    let cursor = optional_cursor(value, cursor_key)?;
+    if azure && !cursor.is_empty() {
+        let next = Url::parse(&cursor).map_err(|_| invalid("Invalid Graph continuation"))?;
+        if next.origin() != url.origin()
+            || next.path() != url.path()
+            || !next.username().is_empty()
+            || next.password().is_some()
+            || next.fragment().is_some()
+        {
+            return Err(invalid("Graph continuation left the users endpoint"));
+        }
+    }
+    let mut page = Map::new();
+    page.insert(field.into(), json!(filtered));
+    if !azure {
+        page.insert("kind".into(), json!(kind));
+    }
+    if !cursor.is_empty() {
+        page.insert(cursor_key.into(), json!(cursor));
+    }
+    Ok(Value::Object(page))
+}
+fn expand_nested_groups(
+    groups: &mut [CloudGroup],
+    children: &HashMap<String, HashSet<String>>,
+) -> AppResult<()> {
+    let direct: HashMap<String, HashSet<String>> = groups
+        .iter()
+        .map(|g| (g.id.clone(), g.members.clone()))
+        .collect();
+    if children
+        .values()
+        .flatten()
+        .any(|id| !direct.contains_key(id))
+    {
+        return Err(invalid(
+            "Nested Google group is absent from the complete customer group catalog",
+        ));
+    }
+    let mut work = 0usize;
+    let mut total = 0usize;
+    let tick = |work: &mut usize| -> AppResult<()> {
+        *work += 1;
+        if *work > 2_000_000 {
+            Err(invalid(
+                "Nested Google group expansion exceeds its work bound",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    for group in groups {
+        let mut visited = HashSet::new();
+        let mut pending = vec![group.id.clone()];
+        let mut users = HashSet::new();
+        while let Some(id) = pending.pop() {
+            tick(&mut work)?;
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            for user in &direct[&id] {
+                tick(&mut work)?;
+                users.insert(user.clone());
+            }
+            if let Some(next) = children.get(&id) {
+                for child in next {
+                    tick(&mut work)?;
+                    pending.push(child.clone());
+                }
+            }
+            if users.len() > MEMBERS {
+                return Err(invalid("Nested Google group exceeds the membership bound"));
+            }
+        }
+        total += users.len();
+        if total > MEMBERS {
+            return Err(invalid("Expanded Google memberships exceed 200000"));
+        }
+        group.members = users;
+    }
+    Ok(())
+}
 struct Reader<'a> {
-    conn: &'a mut PgConnection,
+    stage: &'a super::syncer_cloud_stage::CloudStage,
     s: &'a Syncer,
-    bytes: usize,
-    requests: usize,
+    sequence: usize,
     binding: Option<String>,
 }
 impl Reader<'_> {
     async fn final_check(&mut self) -> AppResult<()> {
-        let binding =
-            super::syncer_network_service::network_binding_conn(self.conn, self.s).await?;
-        if self.binding != binding {
-            return Err(AppError::Authorization(
-                "Cloud directory network approval changed; start a new synchronization".into(),
-            ));
-        }
-        Ok(())
+        self.stage.fence().await
     }
     async fn request(
         &mut self,
@@ -566,21 +746,31 @@ impl Reader<'_> {
         token: Option<&str>,
         form: Option<&Vec<(&str, String)>>,
     ) -> AppResult<Value> {
-        self.requests += 1;
-        if self.requests > 4096 {
-            return Err(invalid("Cloud directory exceeds 4096 requests"));
+        let cache = method == Method::GET;
+        let sequence = self.sequence;
+        if cache {
+            self.sequence += 1;
+            if self.sequence > 4096 {
+                return Err(invalid("Cloud directory exceeds 4096 pages"));
+            }
+            if let Some(value) = self.stage.cached(sequence, &url).await? {
+                return sanitize_page(self.s, &url, &value);
+            }
         }
-        let binding =
-            super::syncer_network_service::network_binding_conn(self.conn, self.s).await?;
-        if self.binding != binding {
-            return Err(AppError::Authorization(
-                "Cloud directory network approval changed; start a new synchronization".into(),
-            ));
-        }
-        let allowed = self.binding.is_some();
-        let client = super::system_gap_service::client(&url, allowed).await?;
+        let phase = if !cache {
+            "authentication"
+        } else if url.path().ends_with("/members") {
+            "members"
+        } else if url.path().ends_with("/groups") {
+            "groups"
+        } else {
+            "users"
+        };
+        self.stage.before_request(phase).await?;
+        // before_request releases its transaction before DNS and HTTP begin.
+        let client = super::system_gap_service::client(&url, self.binding.is_some()).await?;
         let mut request = client
-            .request(method, url)
+            .request(method, url.clone())
             .header("Accept", "application/json");
         if let Some(token) = token {
             request = request.bearer_auth(token);
@@ -588,15 +778,24 @@ impl Reader<'_> {
         if let Some(form) = form {
             request = request.form(form);
         }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|_| invalid("Cloud directory HTTP request failed; no changes imported"))?;
+        let mut response = request.send().await.map_err(|_| {
+            AppError::Internal("Cloud HTTP request interrupted; durable pages retained".into())
+        })?;
         if response.status() != reqwest::StatusCode::OK {
-            return Err(invalid(&format!(
-                "Cloud directory returned HTTP {}; no changes imported",
+            let message = format!(
+                "Cloud directory returned HTTP {}; no local changes imported",
                 response.status().as_u16()
-            )));
+            );
+            return Err(
+                if response.status().is_server_error()
+                    || response.status().as_u16() == 429
+                    || cache && response.status().as_u16() == 401
+                {
+                    AppError::Internal(message)
+                } else {
+                    invalid(&message)
+                },
+            );
         }
         if response
             .content_length()
@@ -605,26 +804,29 @@ impl Reader<'_> {
             return Err(invalid("Cloud directory page exceeds 8 MiB"));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| invalid("Interrupted cloud directory response"))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|_| {
+            AppError::Internal(
+                "Interrupted cloud directory response; durable pages retained".into(),
+            )
+        })? {
             if bytes.len() + chunk.len() > PAGE {
                 return Err(invalid("Cloud directory page exceeds 8 MiB"));
             }
             bytes.extend_from_slice(&chunk);
         }
-        self.bytes += bytes.len();
-        if self.bytes > TOTAL {
-            return Err(invalid("Cloud directory snapshot exceeds 64 MiB"));
-        }
+        self.stage.account_bytes(bytes.len()).await?;
         let value: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| invalid("Malformed cloud directory JSON; no changes imported"))?;
+            .map_err(|_| invalid("Malformed cloud directory JSON; no local changes imported"))?;
         if !value.is_object() || value.get("error").is_some() {
             return Err(invalid("Cloud directory returned an error document"));
         }
-        Ok(value)
+        if cache {
+            let value = sanitize_page(self.s, &url, &value)?;
+            self.stage.checkpoint(sequence, &url, &value).await?;
+            Ok(value)
+        } else {
+            Ok(value)
+        } // Authentication responses are never staged.
     }
     async fn google_list(
         &mut self,
@@ -787,8 +989,6 @@ struct GroupLink {
 }
 #[derive(sqlx::FromRow)]
 struct Membership {
-    source_group_key: String,
-    user_id: String,
     group_id: String,
     user_group_id: Option<String>,
     group_value: String,

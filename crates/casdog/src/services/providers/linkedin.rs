@@ -44,7 +44,12 @@ impl OAuthProviderTrait for LinkedInProvider {
         )
     }
 
-    async fn exchange_code(&self, code: &str, redirect_uri: &str) -> AppResult<String> {
+    async fn exchange_code_token(
+        &self,
+        code: &str,
+        redirect_uri: &str,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+    ) -> AppResult<super::oauth_provider::OAuthToken> {
         let client = reqwest::Client::new();
         let resp = client
             .post("https://www.linkedin.com/oauth/v2/accessToken")
@@ -65,10 +70,16 @@ impl OAuthProviderTrait for LinkedInProvider {
             .await
             .map_err(|e| AppError::Internal(format!("LinkedIn token parse failed: {}", e)))?;
 
-        Ok(token_resp.access_token)
+        Ok((token_resp.access_token).into())
     }
 
-    async fn get_user_info(&self, access_token: &str) -> AppResult<ProviderUserInfo> {
+    async fn get_user_info_verified(
+        &self,
+        envelope: &super::oauth_provider::OAuthToken,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+        _identity: Option<super::oauth_provider::VerifiedIdentity>,
+    ) -> AppResult<ProviderUserInfo> {
+        let access_token = envelope.access_token.as_str();
         let client = reqwest::Client::new();
         let resp = client
             .get("https://api.linkedin.com/v2/userinfo")

@@ -1,3 +1,5 @@
+> Historical snapshot from 2026-11-11. For the current runtime and release checks use the [README](../README.md).
+
 # Casdoor 改写复核（更新至 2026-11-13）
 
 ## 基线与结论

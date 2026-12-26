@@ -242,7 +242,7 @@ async fn token(pool: &PgPool, owner: &str) -> (String, String) {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
-async fn smtp_modes_native_legacy_crud_tenant_and_real_delivery() {
+async fn smtp_modes_native_crud_tenant_and_real_delivery() {
     AppConfig::load().unwrap();
     let url = std::env::var("CASDOG_TEST_DATABASE_URL").unwrap();
     let pool = PgPoolOptions::new()
@@ -266,11 +266,8 @@ async fn smtp_modes_native_legacy_crud_tenant_and_real_delivery() {
         .await
         .unwrap();
     let (foreign_id, foreign) = token(&pool, &foreign_owner).await;
-    let service = Service::new(casdog::routes::create_router()).hoop(
-        salvo::affix_state::AffixList::new()
-            .inject(pool.clone())
-            .inject(casdog::diesel_pool::create_diesel_pool(&url).await.unwrap()),
-    );
+    let service = Service::new(casdog::routes::create_router())
+        .hoop(salvo::affix_state::AffixList::new().inject(pool.clone()));
     for (index, mode, legacy_bool, success) in [
         (0, None, false, false),
         (1, Some("Auto"), false, true),
@@ -343,20 +340,20 @@ async fn smtp_modes_native_legacy_crud_tenant_and_real_delivery() {
         ok(
             &service,
             &admin,
-            "POST",
-            &format!("/api/update-provider?id={owner}/{name}"),
-            Some(json!({"owner":owner,"name":name,"sslMode":"Enable"})),
+            "PUT",
+            &format!("/api/providers/{pid}"),
+            Some(json!({"ssl_mode":"Enable"})),
         )
         .await;
         let legacy = ok(
             &service,
             &admin,
             "GET",
-            &format!("/api/get-provider?id={owner}/{name}"),
+            &format!("/api/providers/{pid}"),
             None,
         )
         .await;
-        assert_eq!(legacy["data"]["sslMode"], "Enable");
+        assert_eq!(legacy["ssl_mode"], "Enable");
         ok(
             &service,
             &admin,
@@ -369,11 +366,11 @@ async fn smtp_modes_native_legacy_crud_tenant_and_real_delivery() {
             &service,
             &admin,
             "GET",
-            &format!("/api/get-provider?id={owner}/{name}"),
+            &format!("/api/providers/{pid}"),
             None,
         )
         .await;
-        assert_eq!(legacy["data"]["sslMode"], "Disable");
+        assert_eq!(legacy["ssl_mode"], "Disable");
     }
     let rejected=request(&service,&admin,"POST","/api/providers",Some(json!({"owner":owner,"name":"unsupported","display_name":"Unsupported","category":"Storage","type":"Local","ssl_mode":"Enable"}))).await;
     assert_eq!(rejected.status_code, Some(StatusCode::BAD_REQUEST));

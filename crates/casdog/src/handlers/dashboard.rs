@@ -3,62 +3,41 @@ use sqlx::{Pool, Postgres};
 
 use crate::error::{AppError, AppResult};
 
-#[endpoint(tags("Dashboard"), summary = "Get dashboard statistics")]
-pub async fn get_dashboard(depot: &mut Depot) -> AppResult<Json<serde_json::Value>> {
+#[derive(sqlx::FromRow, serde::Serialize)]
+struct Counts {
+    users: i64,
+    organizations: i64,
+    applications: i64,
+    providers: i64,
+    active_sessions: i64,
+}
+
+async fn counts(depot: &Depot) -> AppResult<Counts> {
     let pool = depot
         .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
-        .clone();
+        .map_err(|_| AppError::Internal("Database unavailable".into()))?;
+    Ok(sqlx::query_as(
+        "SELECT
+ (SELECT count(*) FROM users WHERE NOT is_deleted) AS users,
+ (SELECT count(*) FROM organizations WHERE NOT is_deleted) AS organizations,
+ (SELECT count(*) FROM applications WHERE NOT is_deleted) AS applications,
+ (SELECT count(*) FROM providers) AS providers,
+ (SELECT count(*) FROM sessions WHERE expires_at IS NULL OR expires_at>now()) AS active_sessions",
+    )
+    .fetch_one(pool)
+    .await?)
+}
 
-    let user_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE is_deleted = FALSE")
-        .fetch_one(&pool)
-        .await?;
-    let org_count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM organizations WHERE is_deleted = FALSE")
-            .fetch_one(&pool)
-            .await?;
-    let app_count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM applications WHERE is_deleted = FALSE")
-            .fetch_one(&pool)
-            .await?;
-    let provider_count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM providers WHERE is_deleted = FALSE")
-            .fetch_one(&pool)
-            .await?;
-    let session_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sessions")
-        .fetch_one(&pool)
-        .await?;
-
-    Ok(Json(serde_json::json!({
-        "status": "ok",
-        "data": {
-            "users": user_count.0,
-            "organizations": org_count.0,
-            "applications": app_count.0,
-            "providers": provider_count.0,
-            "active_sessions": session_count.0,
-        }
-    })))
+#[endpoint(tags("Dashboard"), summary = "Get dashboard statistics")]
+pub async fn get_dashboard(depot: &mut Depot) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(
+        serde_json::json!({"status":"ok","data":counts(depot).await?}),
+    ))
 }
 
 #[endpoint(tags("Dashboard"), summary = "Get Prometheus-style metrics")]
 pub async fn get_metrics(depot: &mut Depot) -> AppResult<String> {
-    let pool = depot
-        .get_typed::<Pool<Postgres>>()
-        .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
-        .clone();
-
-    let user_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE is_deleted = FALSE")
-        .fetch_one(&pool)
-        .await?;
-    let org_count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM organizations WHERE is_deleted = FALSE")
-            .fetch_one(&pool)
-            .await?;
-    let session_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sessions")
-        .fetch_one(&pool)
-        .await?;
-
+    let stats = counts(depot).await?;
     let metrics = format!(
         "# HELP casdog_users_total Total number of users\n\
          # TYPE casdog_users_total gauge\n\
@@ -69,8 +48,11 @@ pub async fn get_metrics(depot: &mut Depot) -> AppResult<String> {
          # HELP casdog_sessions_active Active sessions\n\
          # TYPE casdog_sessions_active gauge\n\
          casdog_sessions_active {}\n",
-        user_count.0, org_count.0, session_count.0,
+        stats.users, stats.organizations, stats.active_sessions,
     );
 
-    Ok(metrics)
+    Ok(format!(
+        "{metrics}casdog_access_log_failures_total {}\n",
+        crate::hoops::record_filter::LOG_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
+    ))
 }

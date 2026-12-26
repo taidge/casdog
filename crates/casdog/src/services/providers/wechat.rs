@@ -114,7 +114,6 @@ impl WeChatProvider {
 }
 #[derive(Serialize, Deserialize)]
 struct Token {
-    access_token: String,
     openid: String,
     #[serde(default)]
     unionid: Option<String>,
@@ -147,7 +146,12 @@ impl OAuthProviderTrait for WeChatProvider {
             urlencoding::encode(state)
         )
     }
-    async fn exchange_code(&self, code: &str, _redirect_uri: &str) -> AppResult<String> {
+    async fn exchange_code_token(
+        &self,
+        code: &str,
+        _redirect_uri: &str,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+    ) -> AppResult<super::oauth_provider::OAuthToken> {
         if code.is_empty() || code.len() > 2048 || code.chars().any(char::is_control) {
             return Err(denied());
         }
@@ -171,24 +175,32 @@ impl OAuthProviderTrait for WeChatProvider {
             .filter(|s| identity(s))
             .ok_or_else(denied)?;
         let unionid = optional_identity(&value, "unionid")?;
-        serde_json::to_string(&Token {
+        Ok(super::oauth_provider::OAuthToken {
             access_token: access_token.into(),
-            openid: openid.into(),
-            unionid,
-            app_id: self.app_id.clone(),
-            variant: self.variant,
+            extra: serde_json::to_value(Token {
+                openid: openid.into(),
+                unionid,
+                app_id: self.app_id.clone(),
+                variant: self.variant,
+            })
+            .map_err(|_| denied())?,
         })
-        .map_err(|_| denied())
     }
-    async fn get_user_info(&self, access_token: &str) -> AppResult<ProviderUserInfo> {
+    async fn get_user_info_verified(
+        &self,
+        envelope: &super::oauth_provider::OAuthToken,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+        _identity: Option<super::oauth_provider::VerifiedIdentity>,
+    ) -> AppResult<ProviderUserInfo> {
+        let access_token = envelope.access_token.as_str();
         if access_token.len() > 16384 {
             return Err(denied());
         }
-        let token: Token = serde_json::from_str(access_token).map_err(|_| denied())?;
+        let token: Token = serde_json::from_value(envelope.extra.clone()).map_err(|_| denied())?;
         if token.app_id != self.app_id
             || token.variant != self.variant
             || !identity(&token.openid)
-            || token.access_token.is_empty()
+            || access_token.is_empty()
         {
             return Err(denied());
         }
@@ -196,7 +208,7 @@ impl OAuthProviderTrait for WeChatProvider {
             .request(
                 "/sns/userinfo",
                 &[
-                    ("access_token", &token.access_token),
+                    ("access_token", access_token),
                     ("openid", &token.openid),
                     ("lang", "zh_CN"),
                 ],

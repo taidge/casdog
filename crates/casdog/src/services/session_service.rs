@@ -185,7 +185,7 @@ impl SessionService {
 
     /// Create a new session with proper expiry time
     pub async fn create_login_session(
-        pool: &PgPool,
+        pool: &mut sqlx::PgConnection,
         user_id: &str,
         _user_name: &str,
         owner: &str,

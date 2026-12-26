@@ -39,7 +39,12 @@ impl OAuthProviderTrait for DingTalkProvider {
         )
     }
 
-    async fn exchange_code(&self, code: &str, _redirect_uri: &str) -> AppResult<String> {
+    async fn exchange_code_token(
+        &self,
+        code: &str,
+        _redirect_uri: &str,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+    ) -> AppResult<super::oauth_provider::OAuthToken> {
         let client = reqwest::Client::new();
 
         // First, get access_token using app credentials
@@ -60,10 +65,16 @@ impl OAuthProviderTrait for DingTalkProvider {
             .await
             .map_err(|e| AppError::Internal(format!("DingTalk token parse failed: {}", e)))?;
 
-        Ok(token_data.access_token)
+        Ok((token_data.access_token).into())
     }
 
-    async fn get_user_info(&self, access_token: &str) -> AppResult<ProviderUserInfo> {
+    async fn get_user_info_verified(
+        &self,
+        envelope: &super::oauth_provider::OAuthToken,
+        _context: &super::oauth_provider::OAuthExchangeContext,
+        _identity: Option<super::oauth_provider::VerifiedIdentity>,
+    ) -> AppResult<ProviderUserInfo> {
+        let access_token = envelope.access_token.as_str();
         let client = reqwest::Client::new();
 
         // Get user info using access token

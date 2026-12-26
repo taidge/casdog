@@ -1,23 +1,19 @@
 use chrono::Utc;
-use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
 use uuid::Uuid;
 
-use crate::diesel_pool::DieselPool;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AssignPermissionRequest, CreatePermissionRequest, Permission, PermissionListResponse,
     PermissionQuery, PermissionResponse, UpdatePermissionRequest,
 };
-use crate::schema::{permissions, role_permissions};
 
 #[derive(Clone)]
 pub struct PermissionService {
-    pool: DieselPool,
+    pool: sqlx::PgPool,
 }
 
 impl PermissionService {
-    pub fn new(pool: DieselPool) -> Self {
+    pub fn new(pool: sqlx::PgPool) -> Self {
         Self { pool }
     }
 
@@ -25,142 +21,61 @@ impl PermissionService {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now();
 
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let permission = diesel::insert_into(permissions::table)
-            .values((
-                permissions::id.eq(&id),
-                permissions::owner.eq(&req.owner),
-                permissions::name.eq(&req.name),
-                permissions::display_name.eq(&req.display_name),
-                permissions::description.eq(&req.description),
-                permissions::resource_type.eq(&req.resource_type),
-                permissions::resources.eq(&req.resources),
-                permissions::actions.eq(&req.actions),
-                permissions::effect.eq(req.effect.as_deref().unwrap_or("allow")),
-                permissions::is_enabled.eq(req.is_enabled.unwrap_or(true)),
-                permissions::created_at.eq(now),
-                permissions::updated_at.eq(now),
-            ))
-            .returning(Permission::as_returning())
-            .get_result(&mut conn)
-            .await
-            .map_err(|e| match e {
-                diesel::result::Error::DatabaseError(
-                    diesel::result::DatabaseErrorKind::UniqueViolation,
-                    _,
-                ) => AppError::Conflict(format!(
-                    "Permission '{}' already exists in '{}'",
-                    req.name, req.owner
-                )),
-                _ => AppError::Internal(e.to_string()),
-            })?;
-
-        Ok(permission.into())
+        let mut tx = self.pool.begin().await?;
+        let row=sqlx::query_as::<_, Permission>("INSERT INTO permissions (id, owner, name, display_name, description, resource_type, resources, actions, effect, is_enabled, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *")
+.bind(&id)
+.bind(&req.owner)
+.bind(&req.name)
+.bind(&req.display_name)
+.bind(&req.description)
+.bind(&req.resource_type)
+.bind(&req.resources)
+.bind(&req.actions)
+.bind(req.effect.as_deref().unwrap_or("allow"))
+.bind(req.is_enabled.unwrap_or(true))
+.bind(now)
+.bind(now).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(row.into())
     }
-
     pub async fn get_by_id(&self, id: &str) -> AppResult<PermissionResponse> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let permission = permissions::table
-            .filter(permissions::id.eq(id))
-            .filter(permissions::is_deleted.eq(false))
-            .first::<Permission>(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound(format!("Permission with id '{}' not found", id)))?;
-
-        Ok(permission.into())
+        let row = sqlx::query_as::<_, Permission>(
+            "SELECT * FROM permissions WHERE NOT is_deleted AND id=$1 LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(Into::into)
+            .ok_or_else(|| AppError::NotFound("Permission not found".into()))
     }
-
     pub async fn list(&self, query: PermissionQuery) -> AppResult<PermissionListResponse> {
         let page = query.page.unwrap_or(1).max(1);
-        let page_size = query.page_size.unwrap_or(20).min(100);
-        let offset = (page - 1) * page_size;
-
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let (perm_list, total): (Vec<Permission>, i64) = if let Some(ref owner) = query.owner {
-            let perm_list = permissions::table
-                .filter(permissions::owner.eq(owner))
-                .filter(permissions::is_deleted.eq(false))
-                .order(permissions::created_at.desc())
-                .limit(page_size)
-                .offset(offset)
-                .load::<Permission>(&mut conn)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-
-            let total: i64 = permissions::table
-                .filter(permissions::owner.eq(owner))
-                .filter(permissions::is_deleted.eq(false))
-                .count()
-                .get_result(&mut conn)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-
-            (perm_list, total)
-        } else {
-            let perm_list = permissions::table
-                .filter(permissions::is_deleted.eq(false))
-                .order(permissions::created_at.desc())
-                .limit(page_size)
-                .offset(offset)
-                .load::<Permission>(&mut conn)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-
-            let total: i64 = permissions::table
-                .filter(permissions::is_deleted.eq(false))
-                .count()
-                .get_result(&mut conn)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-
-            (perm_list, total)
-        };
-
+        let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
+        let offset = (page - 1)
+            .checked_mul(page_size)
+            .ok_or_else(|| AppError::Validation("Page out of range".into()))?;
+        let rows=sqlx::query_as::<_,Permission>("SELECT * FROM permissions WHERE NOT is_deleted AND ($1::text IS NULL OR owner=$1) ORDER BY created_at DESC,id LIMIT $2 OFFSET $3").bind(query.owner.as_deref()).bind(page_size).bind(offset).fetch_all(&self.pool).await?;
+        let total=sqlx::query_scalar("SELECT count(*) FROM permissions WHERE NOT is_deleted AND ($1::text IS NULL OR owner=$1)").bind(query.owner.as_deref()).fetch_one(&self.pool).await?;
         Ok(PermissionListResponse {
-            data: perm_list.into_iter().map(|p| p.into()).collect(),
+            data: rows.into_iter().map(Into::into).collect(),
             total,
             page,
             page_size,
         })
     }
-
     pub async fn update(
         &self,
         id: &str,
         req: UpdatePermissionRequest,
     ) -> AppResult<PermissionResponse> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let mut permission = permissions::table
-            .filter(permissions::id.eq(id))
-            .filter(permissions::is_deleted.eq(false))
-            .first::<Permission>(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound(format!("Permission with id '{}' not found", id)))?;
-
+        let mut tx = self.pool.begin().await?;
+        let mut permission = sqlx::query_as::<_, Permission>(
+            "SELECT * FROM permissions WHERE NOT is_deleted AND id=$1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Permission not found".into()))?;
         if let Some(display_name) = req.display_name {
             permission.display_name = display_name;
         }
@@ -184,125 +99,43 @@ impl PermissionService {
         }
         permission.updated_at = Utc::now();
 
-        let updated_permission = diesel::update(permissions::table.filter(permissions::id.eq(id)))
-            .set((
-                permissions::display_name.eq(&permission.display_name),
-                permissions::description.eq(&permission.description),
-                permissions::resource_type.eq(&permission.resource_type),
-                permissions::resources.eq(&permission.resources),
-                permissions::actions.eq(&permission.actions),
-                permissions::effect.eq(&permission.effect),
-                permissions::is_enabled.eq(permission.is_enabled),
-                permissions::updated_at.eq(permission.updated_at),
-            ))
-            .returning(Permission::as_returning())
-            .get_result(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        Ok(updated_permission.into())
+        let row=sqlx::query_as::<_,Permission>("UPDATE permissions SET display_name=$2, description=$3, resource_type=$4, resources=$5, actions=$6, effect=$7, is_enabled=$8, updated_at=$9 WHERE id=$1 RETURNING *").bind(id)
+.bind(&permission.display_name)
+.bind(&permission.description)
+.bind(&permission.resource_type)
+.bind(&permission.resources)
+.bind(&permission.actions)
+.bind(&permission.effect)
+.bind(permission.is_enabled)
+.bind(permission.updated_at).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(row.into())
     }
-
     pub async fn delete(&self, id: &str) -> AppResult<()> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let count = diesel::update(
-            permissions::table
-                .filter(permissions::id.eq(id))
-                .filter(permissions::is_deleted.eq(false)),
-        )
-        .set((
-            permissions::is_deleted.eq(true),
-            permissions::updated_at.eq(Utc::now()),
-        ))
-        .execute(&mut conn)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        if count == 0 {
-            return Err(AppError::NotFound(format!(
-                "Permission with id '{}' not found",
-                id
-            )));
-        }
-
+        if sqlx::query("UPDATE permissions SET is_deleted=true,updated_at=now() WHERE id=$1 AND NOT is_deleted").bind(id).execute(&self.pool).await?.rows_affected()==0 {
+ return Err(AppError::NotFound("Record not found".into()))
+ }
         Ok(())
     }
-
     pub async fn assign_permission(&self, req: AssignPermissionRequest) -> AppResult<()> {
-        let id = Uuid::new_v4().to_string();
-        let now = Utc::now();
-
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        diesel::insert_into(role_permissions::table)
-            .values((
-                role_permissions::id.eq(&id),
-                role_permissions::role_id.eq(&req.role_id),
-                role_permissions::permission_id.eq(&req.permission_id),
-                role_permissions::created_at.eq(now),
-            ))
-            .on_conflict((role_permissions::role_id, role_permissions::permission_id))
-            .do_nothing()
-            .execute(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
+        sqlx::query("INSERT INTO role_permissions(id,role_id,permission_id) VALUES ($1,$2,$3) ON CONFLICT (role_id,permission_id) DO NOTHING").bind(Uuid::new_v4().to_string()).bind(req.role_id).bind(req.permission_id).execute(&self.pool).await?;
         Ok(())
     }
-
     pub async fn remove_permission(&self, role_id: &str, permission_id: &str) -> AppResult<()> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let count = diesel::delete(
-            role_permissions::table
-                .filter(role_permissions::role_id.eq(role_id))
-                .filter(role_permissions::permission_id.eq(permission_id)),
-        )
-        .execute(&mut conn)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        if count == 0 {
-            return Err(AppError::NotFound(format!(
-                "Permission assignment not found for role '{}' and permission '{}'",
-                role_id, permission_id
-            )));
+        if sqlx::query("DELETE FROM role_permissions WHERE role_id=$1 AND permission_id=$2")
+            .bind(role_id)
+            .bind(permission_id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected()
+            == 0
+        {
+            return Err(AppError::NotFound("Assignment not found".into()));
         }
-
         Ok(())
     }
-
     pub async fn get_role_permissions(&self, role_id: &str) -> AppResult<Vec<PermissionResponse>> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let perm_list = permissions::table
-            .inner_join(
-                role_permissions::table.on(permissions::id.eq(role_permissions::permission_id)),
-            )
-            .filter(role_permissions::role_id.eq(role_id))
-            .filter(permissions::is_deleted.eq(false))
-            .select(Permission::as_select())
-            .load::<Permission>(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        Ok(perm_list.into_iter().map(|p| p.into()).collect())
+        let rows=sqlx::query_as::<_,Permission>("SELECT p.* FROM permissions p JOIN role_permissions rp ON p.id=rp.permission_id WHERE rp.role_id=$1 AND NOT p.is_deleted ORDER BY p.id").bind(role_id).fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 }

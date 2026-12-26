@@ -598,53 +598,6 @@ impl CheckService {
         Ok(now > expiration)
     }
 
-    /// Check invitation code validity.
-    /// Finds an invitation matching the code for the owner.
-    /// Checks if it's for the right application (or "All").
-    /// Checks remaining quota.
-    /// Returns the invitation ID on success.
-    pub async fn check_invitation_code(
-        pool: &PgPool,
-        owner: &str,
-        code: &str,
-        application_name: Option<&str>,
-    ) -> AppResult<String> {
-        let row: Option<(String, Option<String>, i32, i32)> = sqlx::query_as(
-            r#"
-            SELECT id, application, quota, used_count
-            FROM invitations
-            WHERE owner = $1 AND code = $2 AND is_deleted = false
-            "#,
-        )
-        .bind(owner)
-        .bind(code)
-        .fetch_optional(pool)
-        .await?;
-
-        let (invitation_id, invitation_app, quota, used_count) =
-            row.ok_or_else(|| AppError::Validation("Invalid invitation code".to_string()))?;
-
-        // Check if the invitation is for the right application
-        if let Some(app_name) = application_name {
-            if let Some(ref inv_app) = invitation_app {
-                if inv_app != "All" && inv_app != app_name {
-                    return Err(AppError::Validation(
-                        "Invitation code is not valid for this application".to_string(),
-                    ));
-                }
-            }
-        }
-
-        // Check remaining quota (quota of -1 means unlimited)
-        if quota >= 0 && used_count >= quota {
-            return Err(AppError::Validation(
-                "Invitation code has been fully used".to_string(),
-            ));
-        }
-
-        Ok(invitation_id)
-    }
-
     /// Full signup validation (enhanced version).
     /// Validates username, password, email, phone, display name, duplicates,
     /// and required signup items from the application's signup_items configuration.

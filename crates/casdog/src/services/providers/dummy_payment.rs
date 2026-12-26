@@ -32,14 +32,18 @@ impl PaymentProvider for DummyPaymentProvider {
         let pay_url = format!(
             "https://dummy-payment.example.com/pay?order_id={}&amount={}&currency={}",
             req.order_id,
-            req.price * req.quantity as f64,
+            req.price
+                .checked_mul(i64::from(req.quantity))
+                .ok_or_else(|| crate::error::AppError::Validation("Invalid total".into()))?,
             req.currency
         );
 
         tracing::info!(
             "Dummy payment created: order_id={}, amount={} {}",
             req.order_id,
-            req.price * req.quantity as f64,
+            req.price
+                .checked_mul(i64::from(req.quantity))
+                .ok_or_else(|| crate::error::AppError::Validation("Invalid total".into()))?,
             req.currency
         );
 

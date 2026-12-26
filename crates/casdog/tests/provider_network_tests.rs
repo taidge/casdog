@@ -1,7 +1,7 @@
 //! Real authenticated APIs and shared database state for private OAuth grants.
 use casdog::{
-    config::AppConfig, diesel_pool::create_diesel_pool, error::AppError, hoops::authz::Principal,
-    models::Provider, services::provider_network_service,
+    config::AppConfig, error::AppError, hoops::authz::Principal, models::Provider,
+    services::provider_network_service,
 };
 use jsonwebtoken::{EncodingKey, Header, encode};
 use salvo::{
@@ -53,11 +53,8 @@ impl Fixture {
             users.push(id);
         }
         let service = Arc::new(
-            Service::new(casdog::routes::create_router()).hoop(
-                salvo::affix_state::AffixList::new()
-                    .inject(pool.clone())
-                    .inject(create_diesel_pool(&url).await.unwrap()),
-            ),
+            Service::new(casdog::routes::create_router())
+                .hoop(salvo::affix_state::AffixList::new().inject(pool.clone())),
         );
         Self {
             pool,

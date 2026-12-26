@@ -1,24 +1,20 @@
 use chrono::Utc;
-use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
 use rand::Rng;
 use uuid::Uuid;
 
-use crate::diesel_pool::DieselPool;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     Application, ApplicationListResponse, ApplicationQuery, ApplicationResponse,
     CreateApplicationRequest, UpdateApplicationRequest,
 };
-use crate::schema::applications;
 
 #[derive(Clone)]
 pub struct AppService {
-    pool: DieselPool,
+    pool: sqlx::PgPool,
 }
 
 impl AppService {
-    pub fn new(pool: DieselPool) -> Self {
+    pub fn new(pool: sqlx::PgPool) -> Self {
         Self { pool }
     }
 
@@ -40,96 +36,76 @@ impl AppService {
         let client_secret = Self::generate_client_secret();
         let now = Utc::now();
 
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let app = diesel::insert_into(applications::table)
-            .values((
-                applications::id.eq(&id),
-                applications::owner.eq(&req.owner),
-                applications::name.eq(&req.name),
-                applications::display_name.eq(&req.display_name),
-                applications::logo.eq(&req.logo),
-                applications::homepage_url.eq(&req.homepage_url),
-                applications::description.eq(&req.description),
-                applications::organization.eq(&req.organization),
-                applications::client_id.eq(&client_id),
-                applications::client_secret.eq(&client_secret),
-                applications::redirect_uris.eq(req.redirect_uris.as_deref().unwrap_or("")),
-                applications::token_format.eq(req.token_format.as_deref().unwrap_or("JWT")),
-                applications::expire_in_hours.eq(req.expire_in_hours.unwrap_or(24)),
-                applications::cert.eq(&req.cert),
-                applications::signup_items.eq(&req.signup_items),
-                applications::signin_items.eq(&req.signin_items),
-                applications::signin_methods.eq(&req.signin_methods),
-                applications::grant_types.eq(&req.grant_types),
-                applications::providers.eq(&req.providers),
-                applications::enable_password.eq(req.enable_password.unwrap_or(true)),
-                applications::enable_signin_session.eq(req.enable_signin_session.unwrap_or(false)),
-                applications::enable_code_signin.eq(req.enable_code_signin.unwrap_or(false)),
-                applications::enable_web_authn.eq(req.enable_web_authn.unwrap_or(false)),
-                applications::enable_internal_signup.eq(req.enable_internal_signup.unwrap_or(true)),
-                applications::enable_idp_signup.eq(req.enable_idp_signup.unwrap_or(true)),
-                applications::created_at.eq(now),
-                applications::updated_at.eq(now),
-            ))
-            .returning(Application::as_returning())
-            .get_result(&mut conn)
-            .await
-            .map_err(|e| match e {
-                diesel::result::Error::DatabaseError(
-                    diesel::result::DatabaseErrorKind::UniqueViolation,
-                    _,
-                ) => AppError::Conflict(format!("Application '{}' already exists", req.name)),
-                _ => AppError::Internal(e.to_string()),
-            })?;
-
-        Ok(app.into())
+        let mut tx = self.pool.begin().await?;
+        let row=sqlx::query_as::<_, Application>("INSERT INTO applications (id, owner, name, display_name, logo, homepage_url, description, organization, client_id, client_secret, redirect_uris, token_format, expire_in_hours, cert, signup_items, signin_items, signin_methods, grant_types, providers, enable_password, enable_signin_session, enable_code_signin, enable_web_authn, enable_internal_signup, enable_idp_signup, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27) RETURNING *")
+.bind(&id)
+.bind(&req.owner)
+.bind(&req.name)
+.bind(&req.display_name)
+.bind(&req.logo)
+.bind(&req.homepage_url)
+.bind(&req.description)
+.bind(&req.organization)
+.bind(&client_id)
+.bind(&client_secret)
+.bind(req.redirect_uris.as_deref().unwrap_or(""))
+.bind(req.token_format.as_deref().unwrap_or("JWT"))
+.bind(req.expire_in_hours.unwrap_or(24))
+.bind(&req.cert)
+.bind(&req.signup_items)
+.bind(&req.signin_items)
+.bind(&req.signin_methods)
+.bind(&req.grant_types)
+.bind(&req.providers)
+.bind(req.enable_password.unwrap_or(true))
+.bind(req.enable_signin_session.unwrap_or(false))
+.bind(req.enable_code_signin.unwrap_or(false))
+.bind(req.enable_web_authn.unwrap_or(false))
+.bind(req.enable_internal_signup.unwrap_or(true))
+.bind(req.enable_idp_signup.unwrap_or(true))
+.bind(now)
+.bind(now).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(row.into())
     }
-
     pub async fn get_by_id(&self, id: &str) -> AppResult<ApplicationResponse> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let app = applications::table
-            .filter(applications::id.eq(id))
-            .filter(applications::is_deleted.eq(false))
-            .select(Application::as_select())
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound(format!("Application with id '{}' not found", id)))?;
-
-        Ok(app.into())
+        let row = sqlx::query_as::<_, Application>(
+            "SELECT * FROM applications WHERE NOT is_deleted AND id=$1 LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(Into::into)
+            .ok_or_else(|| AppError::NotFound("Application not found".into()))
     }
-
     pub async fn get_internal_by_id(&self, id: &str) -> AppResult<Application> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let app = applications::table
-            .filter(applications::id.eq(id))
-            .filter(applications::is_deleted.eq(false))
-            .select(Application::as_select())
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound(format!("Application with id '{}' not found", id)))?;
-
-        Ok(app)
+        let row = sqlx::query_as::<_, Application>(
+            "SELECT * FROM applications WHERE NOT is_deleted AND id=$1 LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.ok_or_else(|| AppError::NotFound("Application not found".into()))
     }
-
+    pub async fn get_by_client_id(&self, client_id: &str) -> AppResult<Application> {
+        let row = sqlx::query_as::<_, Application>(
+            "SELECT * FROM applications WHERE NOT is_deleted AND client_id=$1 LIMIT 1",
+        )
+        .bind(client_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.ok_or_else(|| AppError::NotFound("Application not found".into()))
+    }
+    pub async fn get_by_name(&self, owner: &str, name: &str) -> AppResult<Application> {
+        let row = sqlx::query_as::<_, Application>(
+            "SELECT * FROM applications WHERE NOT is_deleted AND owner=$1 AND name=$2 LIMIT 1",
+        )
+        .bind(owner)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.ok_or_else(|| AppError::NotFound("Application not found".into()))
+    }
     pub async fn find_internal(
         &self,
         reference: &str,
@@ -145,221 +121,36 @@ impl AppService {
             }
         }
 
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        // Try to find by id first, then by name
-        let app = applications::table
-            .filter(applications::id.eq(reference))
-            .filter(applications::is_deleted.eq(false))
-            .select(Application::as_select())
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let app = if let Some(app) = app {
-            app
-        } else {
-            applications::table
-                .filter(applications::name.eq(reference))
-                .filter(applications::is_deleted.eq(false))
-                .order(applications::created_at.desc())
-                .select(Application::as_select())
-                .first(&mut conn)
-                .await
-                .optional()
-                .map_err(|e| AppError::Internal(e.to_string()))?
-                .ok_or_else(|| {
-                    AppError::NotFound(format!("Application '{}' not found", reference))
-                })?
-        };
-
-        Ok(app)
+        sqlx::query_as("SELECT * FROM applications WHERE NOT is_deleted AND (id=$1 OR name=$1) ORDER BY (id=$1) DESC,id LIMIT 1").bind(reference).fetch_optional(&self.pool).await?.ok_or_else(||AppError::NotFound("Application not found".into()))
     }
-
-    pub async fn get_by_client_id(&self, client_id: &str) -> AppResult<Application> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let app = applications::table
-            .filter(applications::client_id.eq(client_id))
-            .filter(applications::is_deleted.eq(false))
-            .select(Application::as_select())
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| {
-                AppError::NotFound(format!(
-                    "Application with client_id '{}' not found",
-                    client_id
-                ))
-            })?;
-
-        Ok(app)
-    }
-
-    pub async fn get_by_name(&self, owner: &str, name: &str) -> AppResult<Application> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let app = applications::table
-            .filter(applications::owner.eq(owner))
-            .filter(applications::name.eq(name))
-            .filter(applications::is_deleted.eq(false))
-            .select(Application::as_select())
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| {
-                AppError::NotFound(format!("Application '{}/{}' not found", owner, name))
-            })?;
-
-        Ok(app)
-    }
-
     pub async fn list(&self, query: ApplicationQuery) -> AppResult<ApplicationListResponse> {
         let page = query.page.unwrap_or(1).max(1);
-        let page_size = query.page_size.unwrap_or(20).min(100);
-        let offset = (page - 1) * page_size;
-
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let (apps, total): (Vec<Application>, i64) = match (&query.owner, &query.organization) {
-            (Some(owner), Some(org)) => {
-                let apps = applications::table
-                    .filter(applications::owner.eq(owner))
-                    .filter(applications::organization.eq(org))
-                    .filter(applications::is_deleted.eq(false))
-                    .order(applications::created_at.desc())
-                    .limit(page_size)
-                    .offset(offset)
-                    .select(Application::as_select())
-                    .load(&mut conn)
-                    .await
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-
-                let total: i64 = applications::table
-                    .filter(applications::owner.eq(owner))
-                    .filter(applications::organization.eq(org))
-                    .filter(applications::is_deleted.eq(false))
-                    .count()
-                    .get_result(&mut conn)
-                    .await
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-
-                (apps, total)
-            }
-            (Some(owner), None) => {
-                let apps = applications::table
-                    .filter(applications::owner.eq(owner))
-                    .filter(applications::is_deleted.eq(false))
-                    .order(applications::created_at.desc())
-                    .limit(page_size)
-                    .offset(offset)
-                    .select(Application::as_select())
-                    .load(&mut conn)
-                    .await
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-
-                let total: i64 = applications::table
-                    .filter(applications::owner.eq(owner))
-                    .filter(applications::is_deleted.eq(false))
-                    .count()
-                    .get_result(&mut conn)
-                    .await
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-
-                (apps, total)
-            }
-            (None, Some(org)) => {
-                let apps = applications::table
-                    .filter(applications::organization.eq(org))
-                    .filter(applications::is_deleted.eq(false))
-                    .order(applications::created_at.desc())
-                    .limit(page_size)
-                    .offset(offset)
-                    .select(Application::as_select())
-                    .load(&mut conn)
-                    .await
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-
-                let total: i64 = applications::table
-                    .filter(applications::organization.eq(org))
-                    .filter(applications::is_deleted.eq(false))
-                    .count()
-                    .get_result(&mut conn)
-                    .await
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-
-                (apps, total)
-            }
-            (None, None) => {
-                let apps = applications::table
-                    .filter(applications::is_deleted.eq(false))
-                    .order(applications::created_at.desc())
-                    .limit(page_size)
-                    .offset(offset)
-                    .select(Application::as_select())
-                    .load(&mut conn)
-                    .await
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-
-                let total: i64 = applications::table
-                    .filter(applications::is_deleted.eq(false))
-                    .count()
-                    .get_result(&mut conn)
-                    .await
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-
-                (apps, total)
-            }
-        };
-
+        let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
+        let offset = (page - 1)
+            .checked_mul(page_size)
+            .ok_or_else(|| AppError::Validation("Page out of range".into()))?;
+        let rows=sqlx::query_as::<_,Application>("SELECT * FROM applications WHERE NOT is_deleted AND ($1::text IS NULL OR owner=$1) AND ($2::text IS NULL OR organization=$2) ORDER BY created_at DESC,id LIMIT $3 OFFSET $4").bind(query.owner.as_deref()).bind(query.organization.as_deref()).bind(page_size).bind(offset).fetch_all(&self.pool).await?;
+        let total=sqlx::query_scalar("SELECT count(*) FROM applications WHERE NOT is_deleted AND ($1::text IS NULL OR owner=$1) AND ($2::text IS NULL OR organization=$2)").bind(query.owner.as_deref()).bind(query.organization.as_deref()).fetch_one(&self.pool).await?;
         Ok(ApplicationListResponse {
-            data: apps.into_iter().map(|a| a.into()).collect(),
+            data: rows.into_iter().map(Into::into).collect(),
             total,
             page,
             page_size,
         })
     }
-
     pub async fn update(
         &self,
         id: &str,
         req: UpdateApplicationRequest,
     ) -> AppResult<ApplicationResponse> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let mut app = applications::table
-            .filter(applications::id.eq(id))
-            .filter(applications::is_deleted.eq(false))
-            .select(Application::as_select())
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound(format!("Application with id '{}' not found", id)))?;
-
+        let mut tx = self.pool.begin().await?;
+        let mut app = sqlx::query_as::<_, Application>(
+            "SELECT * FROM applications WHERE NOT is_deleted AND id=$1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Application not found".into()))?;
         if let Some(v) = req.display_name {
             app.display_name = v;
         }
@@ -476,83 +267,53 @@ impl AppService {
         }
         app.updated_at = Utc::now();
 
-        let updated_app = diesel::update(applications::table.filter(applications::id.eq(id)))
-            .set((
-                applications::display_name.eq(&app.display_name),
-                applications::logo.eq(&app.logo),
-                applications::homepage_url.eq(&app.homepage_url),
-                applications::description.eq(&app.description),
-                applications::redirect_uris.eq(&app.redirect_uris),
-                applications::token_format.eq(&app.token_format),
-                applications::expire_in_hours.eq(app.expire_in_hours),
-                applications::refresh_expire_in_hours.eq(app.refresh_expire_in_hours),
-                applications::cert.eq(&app.cert),
-                applications::signup_url.eq(&app.signup_url),
-                applications::signin_url.eq(&app.signin_url),
-                applications::forget_url.eq(&app.forget_url),
-                applications::terms_of_use.eq(&app.terms_of_use),
-                applications::signup_html.eq(&app.signup_html),
-                applications::signin_html.eq(&app.signin_html),
-                applications::signup_items.eq(&app.signup_items),
-                applications::signin_items.eq(&app.signin_items),
-                applications::signin_methods.eq(&app.signin_methods),
-                applications::grant_types.eq(&app.grant_types),
-                applications::providers.eq(&app.providers),
-                applications::saml_reply_url.eq(&app.saml_reply_url),
-                applications::enable_password.eq(app.enable_password),
-                applications::enable_signin_session.eq(app.enable_signin_session),
-                applications::enable_auto_signin.eq(app.enable_auto_signin),
-                applications::enable_code_signin.eq(app.enable_code_signin),
-                applications::enable_saml_compress.eq(app.enable_saml_compress),
-                applications::enable_web_authn.eq(app.enable_web_authn),
-                applications::enable_link_with_email.eq(app.enable_link_with_email),
-                applications::enable_internal_signup.eq(app.enable_internal_signup),
-                applications::enable_idp_signup.eq(app.enable_idp_signup),
-                applications::form_offset.eq(app.form_offset),
-                applications::form_side_html.eq(&app.form_side_html),
-                applications::form_background_url.eq(&app.form_background_url),
-                applications::form_css.eq(&app.form_css),
-                applications::tags.eq(&app.tags),
-                applications::footer_text.eq(&app.footer_text),
-                applications::logout_url.eq(&app.logout_url),
-                applications::logout_redirect_uris.eq(&app.logout_redirect_uris),
-                applications::updated_at.eq(app.updated_at),
-            ))
-            .returning(Application::as_returning())
-            .get_result(&mut conn)
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        Ok(updated_app.into())
+        let row=sqlx::query_as::<_,Application>("UPDATE applications SET display_name=$2, logo=$3, homepage_url=$4, description=$5, redirect_uris=$6, token_format=$7, expire_in_hours=$8, refresh_expire_in_hours=$9, cert=$10, signup_url=$11, signin_url=$12, forget_url=$13, terms_of_use=$14, signup_html=$15, signin_html=$16, signup_items=$17, signin_items=$18, signin_methods=$19, grant_types=$20, providers=$21, saml_reply_url=$22, enable_password=$23, enable_signin_session=$24, enable_auto_signin=$25, enable_code_signin=$26, enable_saml_compress=$27, enable_web_authn=$28, enable_link_with_email=$29, enable_internal_signup=$30, enable_idp_signup=$31, form_offset=$32, form_side_html=$33, form_background_url=$34, form_css=$35, tags=$36, footer_text=$37, logout_url=$38, logout_redirect_uris=$39, updated_at=$40 WHERE id=$1 RETURNING *").bind(id)
+.bind(&app.display_name)
+.bind(&app.logo)
+.bind(&app.homepage_url)
+.bind(&app.description)
+.bind(&app.redirect_uris)
+.bind(&app.token_format)
+.bind(app.expire_in_hours)
+.bind(app.refresh_expire_in_hours)
+.bind(&app.cert)
+.bind(&app.signup_url)
+.bind(&app.signin_url)
+.bind(&app.forget_url)
+.bind(&app.terms_of_use)
+.bind(&app.signup_html)
+.bind(&app.signin_html)
+.bind(&app.signup_items)
+.bind(&app.signin_items)
+.bind(&app.signin_methods)
+.bind(&app.grant_types)
+.bind(&app.providers)
+.bind(&app.saml_reply_url)
+.bind(app.enable_password)
+.bind(app.enable_signin_session)
+.bind(app.enable_auto_signin)
+.bind(app.enable_code_signin)
+.bind(app.enable_saml_compress)
+.bind(app.enable_web_authn)
+.bind(app.enable_link_with_email)
+.bind(app.enable_internal_signup)
+.bind(app.enable_idp_signup)
+.bind(app.form_offset)
+.bind(&app.form_side_html)
+.bind(&app.form_background_url)
+.bind(&app.form_css)
+.bind(&app.tags)
+.bind(&app.footer_text)
+.bind(&app.logout_url)
+.bind(&app.logout_redirect_uris)
+.bind(app.updated_at).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(row.into())
     }
-
     pub async fn delete(&self, id: &str) -> AppResult<()> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        let count = diesel::update(
-            applications::table
-                .filter(applications::id.eq(id))
-                .filter(applications::is_deleted.eq(false)),
-        )
-        .set((
-            applications::is_deleted.eq(true),
-            applications::updated_at.eq(Utc::now()),
-        ))
-        .execute(&mut conn)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-        if count == 0 {
-            return Err(AppError::NotFound(format!(
-                "Application with id '{}' not found",
-                id
-            )));
-        }
-
+        if sqlx::query("UPDATE applications SET is_deleted=true,updated_at=now() WHERE id=$1 AND NOT is_deleted").bind(id).execute(&self.pool).await?.rows_affected()==0 {
+ return Err(AppError::NotFound("Record not found".into()))
+ }
         Ok(())
     }
 }

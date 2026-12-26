@@ -75,18 +75,12 @@ pub async fn update_product(
 }
 
 #[endpoint(tags("products"), summary = "Delete product")]
-pub async fn delete_product(
-    depot: &mut Depot,
-    id: PathParam<String>,
-) -> AppResult<Json<serde_json::Value>> {
+pub async fn delete_product(depot: &mut Depot, id: PathParam<String>) -> AppResult<StatusCode> {
     let pool = depot
         .get_typed::<Pool<Postgres>>()
         .map_err(|_| AppError::Internal("Database pool not found".to_string()))?
         .clone();
 
     ProductService::delete(&pool, &id).await?;
-    Ok(Json(serde_json::json!({
-        "status": "ok",
-        "msg": "Product deleted"
-    })))
+    Ok(StatusCode::NO_CONTENT)
 }
